@@ -84,6 +84,11 @@ Add any of these keywords (separated by spaces or dots) to an input filename bef
 - **CoreELEC / Kodi -> 4K 3D Projector:** Output is designed as 2D-passthrough (`3840x2160p` signal containing two full-width eyes side-by-side). Keep Kodi's stereoscopic 3D mode disabled for these files and switch your projector directly to **3D Side-by-Side (SBS)**.
 - **Meta Quest 3 (4XVR):** Plays the generated Full-SBS `.mkv` files natively via hardware decoding in full 3D.
 
+## Support
+
+If this pipeline saved you time or helped upgrade your 3D home theater setup, you can support the project with a coffee:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/apg2k4)
 ---
 
 ## Disclaimer & License
