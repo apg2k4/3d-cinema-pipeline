@@ -1,0 +1,44 @@
+{
+  "paths": {
+    "watch_dir": "C:\\3D_Pipeline\\input",
+    "final_dir": "C:\\3D_Pipeline\\output_final",
+    "work_dir": "C:\\3D_Pipeline\\work",
+    "output_dir": "C:\\3D_Pipeline\\staging"
+  },
+  "tools": {
+    "python_bin": "C:\\AI3D\\nunif-windows\\python\\python.exe",
+    "nunif_dir": "C:\\AI3D\\nunif-windows\\nunif",
+    "ffmpeg_bin": "C:\\AI3D\\ffmpeg\\ffmpeg.exe",
+    "ffprobe_bin": "C:\\AI3D\\ffmpeg\\ffprobe.exe",
+    "mkvmerge_bin": "C:\\Program Files\\MKVToolNix\\mkvmerge.exe",
+    "mkvextract_bin": "C:\\Program Files\\MKVToolNix\\mkvextract.exe",
+    "mkvpropedit_bin": "C:\\Program Files\\MKVToolNix\\mkvpropedit.exe",
+    "subtitle_edit_dir": "C:\\AI3D\\SubtitleEdit",
+    "auto_download_subtitle_edit": true
+  },
+  "encoding": {
+    "output_suffix": "3FX",
+    "prep_crf": "12",
+    "final_crf": "14",
+    "divergence": "1.5",
+    "animation_divergence": "1.6",
+    "depth_model": "Any_V3_Mono_01",
+    "resolution": "518",
+    "batch_size": "4",
+    "max_workers": "4",
+    "vda_resolution": "448",
+    "vda_batch_size": "2"
+  },
+  "subtitles": [
+    {
+      "iso_codes": ["en", "eng"],
+      "mkv_lang": "eng",
+      "title": "English Forced"
+    },
+    {
+      "iso_codes": ["de", "deu", "ger"],
+      "mkv_lang": "ger",
+      "title": "Deutsch Forced"
+    }
+  ]
+}

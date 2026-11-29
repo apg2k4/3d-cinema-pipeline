@@ -1,0 +1,1592 @@
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import zipfile
+
+APP_BANNER = "3D CINEMA BATCH GENERATOR (2D-to-3D + VAR-IMAX + MV-HEVC)"
+VIDEO_EXTS = (".mkv", ".mp4", ".mov", ".m4v")
+SE_URL = "https://github.com/SubtitleEdit/subtitleedit/releases/download/4.0.7/SE407.zip"
+VDA_MODEL_URL = "https://huggingface.co/depth-anything/Video-Depth-Anything-Large/resolve/main/video_depth_anything_vitl.pth"
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
+
+
+# =========================================================
+# CONFIGURATION LOADER
+# =========================================================
+def load_config(config_path):
+    if not os.path.exists(config_path):
+        print(f"[ERROR] Config file not found: {config_path}")
+        print("        Copy 'config.example.json' to 'config.json' and adjust your local paths.")
+        sys.exit(1)
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        print(f"[ERROR] Failed to parse {config_path}: {e}")
+        sys.exit(1)
+
+
+# =========================================================
+# IN-MEMORY GPU HOOK FOR VARIABLE ASPECT RATIO (VAR / IMAX)
+# =========================================================
+VAR_RUNNER_CODE = r'''import os, sys, collections, threading
+if os.getcwd() not in sys.path:
+    sys.path.insert(0, os.getcwd())
+import torch
+import torch.nn.functional as F
+import iw3.depth_model_factory as dmf
+import iw3.utils as iw3_utils
+
+def _detect_batch_bar_ratios(x, thr=0.024, pooled=True):
+    xb = x.unsqueeze(0) if x.ndim == 3 else x
+    B, C, H, W = xb.shape
+    if H < 64 or W < 64:
+        return [(0.0, 0.0, 0.0, 0.0)] * B
+    with torch.no_grad():
+        peak = xb.amax(dim=1, keepdim=True)
+        w_m, h_m = max(1, W // 25), max(1, H // 25)
+        if pooled and (W - 2 * w_m) >= 16 and (H - 2 * h_m) >= 16:
+            row_p = F.avg_pool2d(peak[:, :, :, w_m:W - w_m], (1, 8), (1, 8)).amax(dim=-1).squeeze(1)
+            col_p = F.avg_pool2d(peak[:, :, h_m:H - h_m, :], (8, 1), (8, 1)).amax(dim=-2).squeeze(1)
+        else:
+            row_p = peak[:, 0, :, w_m:W - w_m].amax(dim=-1)
+            col_p = peak[:, 0, h_m:H - h_m, :].amax(dim=-2)
+        bright_ok = (row_p.amax(dim=-1) > (0.06 if pooled else 0.04)).cpu().tolist()
+        row_act = (row_p > thr).cpu().tolist()
+        col_act = (col_p > thr).cpu().tolist()
+    min_tb, max_tb = max(4, int(H * 0.015)), int(H * 0.22)
+    min_lr, max_lr = max(4, int(W * 0.015)), int(W * 0.22)
+    res = []
+    for b in range(B):
+        if not bright_ok[b]:
+            res.append((0.0, 0.0, 0.0, 0.0))
+            continue
+        ra, ca = row_act[b], col_act[b]
+        sym_tb = min(next((i for i, v in enumerate(ra) if v), H), next((i for i, v in enumerate(reversed(ra)) if v), H))
+        if sym_tb < min_tb or sym_tb > max_tb:
+            sym_tb = 0
+        sym_lr = min(next((i for i, v in enumerate(ca) if v), W), next((i for i, v in enumerate(reversed(ca)) if v), W))
+        if sym_lr < min_lr or sym_lr > max_lr:
+            sym_lr = 0
+        res.append((sym_tb / float(H), sym_tb / float(H), sym_lr / float(W), sym_lr / float(W)))
+    return res
+
+def _neutralize_depth_chw(depth_chw, ratios):
+    if depth_chw is None or ratios is None or all(r <= 0.0 for r in ratios):
+        return depth_chw
+    top_r, bot_r, left_r, right_r = ratios
+    H_d, W_d = depth_chw.shape[-2], depth_chw.shape[-1]
+    dy1, dy2 = int(round(top_r * H_d)), H_d - int(round(bot_r * H_d))
+    dx1, dx2 = int(round(left_r * W_d)), W_d - int(round(right_r * W_d))
+    if dy2 - dy1 < 16 or dx2 - dx1 < 16:
+        return depth_chw
+    iy1, iy2 = min(dy1 + (2 if dy1 > 0 else 0), H_d // 2 - 2), max(dy2 - (2 if dy2 < H_d else 0), H_d // 2 + 2)
+    ix1, ix2 = min(dx1 + (2 if dx1 > 0 else 0), W_d // 2 - 2), max(dx2 - (2 if dx2 < W_d else 0), W_d // 2 + 2)
+    with torch.no_grad():
+        out = depth_chw.clone()
+        act = out[..., iy1:iy2, ix1:ix2]
+        d_min, d_max = act.amin(), act.amax()
+        d_mid = d_min + 0.5 * (d_max - d_min)
+        out[..., dy1:dy2, dx1:dx2].clamp_(min=d_min, max=d_max)
+        if dy1 > 0: out[..., :dy1, :] = d_mid
+        if dy2 < H_d: out[..., dy2:, :] = d_mid
+        if dx1 > 0: out[..., :, :dx1] = d_mid
+        if dx2 < W_d: out[..., :, dx2:] = d_mid
+    return out
+
+_orig_cdm = dmf.create_depth_model
+def _hooked_cdm(model_type, *args, **kwargs):
+    dm = _orig_cdm(model_type, *args, **kwargs)
+    if dm.__class__.__name__ == "VideoDepthAnythingModel":
+        import iw3.video_depth_anything_model as vda_mod
+        if not getattr(vda_mod, "_var_hooked", False):
+            bq, ql = collections.deque(), threading.RLock()
+            orig_pre = vda_mod.batch_preprocess_da
+            def hooked_pre(x, *pa, **pk):
+                if torch.is_tensor(x):
+                    rl = _detect_batch_bar_ratios(x, thr=0.024, pooled=True)
+                    with ql: bq.extend(rl)
+                return orig_pre(x, *pa, **pk)
+            vda_mod.batch_preprocess_da = hooked_pre
+            vda_mod._var_hooked = True
+            vda_mod._var_queue_ref = (bq, ql)
+        else:
+            bq, ql = vda_mod._var_queue_ref
+        orig_norm, orig_rst, orig_ema = dm.minmax_normalize_chw, dm.reset_state, dm.enable_ema
+        def hooked_norm(depth, return_minmax=False):
+            r = None
+            with ql:
+                if bq: r = bq.popleft()
+            if r is not None and depth is not None:
+                depth = _neutralize_depth_chw(depth, r)
+            return orig_norm(depth, return_minmax=return_minmax)
+        def hooked_rst(*a, **k):
+            with ql: bq.clear()
+            return orig_rst(*a, **k)
+        def hooked_ema(*a, **k):
+            with ql: bq.clear()
+            return orig_ema(*a, **k)
+        dm.minmax_normalize_chw, dm.reset_state, dm.enable_ema = hooked_norm, hooked_rst, hooked_ema
+    else:
+        orig_infer = dm.infer
+        def hooked_infer(x, *ia, **ik):
+            xt = x
+            if not torch.is_tensor(xt):
+                from torchvision.transforms import functional as TF
+                xt = TF.to_tensor(xt).to(dm.device)
+            rl = _detect_batch_bar_ratios(xt, thr=0.024, pooled=True)
+            out = orig_infer(x, *ia, **ik)
+            if out is None or not torch.is_tensor(out):
+                return out
+            if out.ndim == 3:
+                return _neutralize_depth_chw(out, rl[0])
+            if out.ndim == 4 and out.shape[0] == len(rl):
+                return torch.stack([_neutralize_depth_chw(out[i], rl[i]) for i in range(out.shape[0])], dim=0)
+            return out
+        dm.infer = hooked_infer
+    return dm
+
+dmf.create_depth_model = _hooked_cdm
+iw3_utils.create_depth_model = _hooked_cdm
+_orig_ad = iw3_utils.apply_divergence
+
+def _hooked_ad(depths, x, args, side_model, *rest, **kwargs):
+    sr = None
+    if torch.is_tensor(x) and torch.is_tensor(depths):
+        sr = _detect_batch_bar_ratios(x, thr=0.012, pooled=False)
+        conv = float(getattr(args, "convergence", 0.5))
+        d3 = (depths.ndim == 3)
+        db = depths.unsqueeze(0).clone() if d3 else depths.clone()
+        Hd, Wd = db.shape[-2], db.shape[-1]
+        mod = False
+        with torch.no_grad():
+            for b, (tr, br, lr, rr) in enumerate(sr):
+                if b >= db.shape[0]: break
+                if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
+                    mod = True
+                    dy1, dy2 = int(round(tr * Hd)), Hd - int(round(br * Hd))
+                    dx1, dx2 = int(round(lr * Wd)), Wd - int(round(rr * Wd))
+                    if dy1 > 0: db[b, :, :dy1, :] = conv
+                    if dy2 < Hd: db[b, :, dy2:, :] = conv
+                    if dx1 > 0: db[b, :, :, :dx1] = conv
+                    if dx2 < Wd: db[b, :, :, dx2:] = conv
+        if mod:
+            depths = db.squeeze(0) if d3 else db
+    le, re_ = _orig_ad(depths, x, args, side_model, *rest, **kwargs)
+    if sr is not None and le is not None and re_ is not None:
+        e3 = (le.ndim == 3)
+        leb, reb = (le.unsqueeze(0), re_.unsqueeze(0)) if e3 else (le, re_)
+        He, We = leb.shape[-2], leb.shape[-1]
+        with torch.no_grad():
+            for b, (tr, br, lr, rr) in enumerate(sr):
+                if b >= leb.shape[0]: break
+                if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
+                    ey1, ey2 = int(round(tr * He)), He - int(round(br * He))
+                    ex1, ex2 = int(round(lr * We)), We - int(round(rr * We))
+                    if ey1 > 0: leb[b, :, :ey1, :] = 0.0; reb[b, :, :ey1, :] = 0.0
+                    if ey2 < He: leb[b, :, ey2:, :] = 0.0; reb[b, :, ey2:, :] = 0.0
+                    if ex1 > 0: leb[b, :, :, :ex1] = 0.0; reb[b, :, :, :ex1] = 0.0
+                    if ex2 < We: leb[b, :, :, ex2:] = 0.0; reb[b, :, :, ex2:] = 0.0
+    return le, re_
+
+iw3_utils.apply_divergence = _hooked_ad
+from iw3.cli import main
+if __name__ == "__main__":
+    main()
+'''
+
+
+class Cinema3DPipeline:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        p = cfg["paths"]
+        t = cfg["tools"]
+        e = cfg["encoding"]
+
+        self.watch_dir = p["watch_dir"]
+        self.final_dir = p["final_dir"]
+        self.work_dir = p["work_dir"]
+        self.failed_local_dir = os.path.join(self.work_dir, "_failed")
+        self.output_dir = p["output_dir"]
+
+        self.python_bin = t["python_bin"]
+        self.nunif_dir = t["nunif_dir"]
+        self.ffmpeg_bin = t["ffmpeg_bin"]
+        self.ffprobe_bin = t["ffprobe_bin"]
+        self.mkvmerge_bin = t["mkvmerge_bin"]
+        self.mkvextract_bin = t["mkvextract_bin"]
+        self.mkvpropedit_bin = t["mkvpropedit_bin"]
+        self.se_dir = t["subtitle_edit_dir"]
+        self.se_exe = os.path.join(self.se_dir, "SubtitleEdit.exe")
+        self.auto_dl_se = bool(t.get("auto_download_subtitle_edit", True))
+
+        self.vda_checkpoint_dir = os.path.join(self.nunif_dir, "iw3", "pretrained_models", "hub", "checkpoints")
+        self.vda_checkpoint_path = os.path.join(self.vda_checkpoint_dir, "video_depth_anything_vitl.pth")
+
+        self.output_suffix = e.get("output_suffix", "3FX")
+        self.prep_crf = str(e.get("prep_crf", "12"))
+        self.final_crf = str(e.get("final_crf", "14"))
+        self.divergence = str(e.get("divergence", "1.5"))
+        self.anim_divergence = str(e.get("animation_divergence", "1.6"))
+        self.depth_model = str(e.get("depth_model", "Any_V3_Mono_01"))
+        self.resolution = str(e.get("resolution", "518"))
+        self.batch_size = str(e.get("batch_size", "4"))
+        self.max_workers = str(e.get("max_workers", "4"))
+        self.vda_resolution = str(e.get("vda_resolution", "448"))
+        self.vda_batch_size = str(e.get("vda_batch_size", "2"))
+
+        self.subtitle_profiles = cfg.get("subtitles", [
+            {"iso_codes": ["en", "eng"], "mkv_lang": "eng", "title": "English Forced"}
+        ])
+
+        self.preprocessed_video = os.path.join(self.work_dir, "temp_1080p_sdr.mkv")
+        self.temp_video_only = os.path.join(self.work_dir, "temp_video_only.mkv")
+        self.temp_silent_3d = os.path.join(self.work_dir, "temp_silent_3d.mkv")
+        self.temp_state_file = os.path.join(self.work_dir, "temp_active_movie.json")
+        self.temp_var_runner = os.path.join(self.work_dir, "temp_iw3_var_runner.py")
+        self.temp_mvhevc_shader = os.path.join(self.work_dir, "temp_mvhevc_p20.glsl")
+
+        self.vulkan_gpu_idx = "0"
+        self.failed_files = set()
+        self.active_transfer_thread = None
+
+    # =========================================================
+    # PRE-FLIGHT PREREQUISITE CHECK
+    # =========================================================
+    def check_prerequisites(self, verbose=True):
+        print("\n[PRE-FLIGHT] Checking system & tool prerequisites...")
+        ok = True
+
+        def _report(status, label, detail=""):
+            icon = "[OK]  " if status == "ok" else ("[WARN]" if status == "warn" else "[FAIL]")
+            if verbose or status != "ok":
+                suffix = f" -> {detail}" if detail else ""
+                print(f"  {icon} {label}{suffix}")
+
+        # 1. Required binaries
+        binaries = [
+            ("Python (nunif)", self.python_bin),
+            ("FFmpeg", self.ffmpeg_bin),
+            ("FFprobe", self.ffprobe_bin),
+            ("mkvmerge", self.mkvmerge_bin),
+            ("mkvextract", self.mkvextract_bin),
+            ("mkvpropedit", self.mkvpropedit_bin),
+        ]
+        for label, path in binaries:
+            if os.path.isfile(path):
+                _report("ok", label, path)
+            else:
+                _report("fail", label, f"Not found at {path}")
+                ok = False
+
+        if os.path.isdir(self.nunif_dir):
+            _report("ok", "nunif directory", self.nunif_dir)
+        else:
+            _report("fail", "nunif directory", f"Not found at {self.nunif_dir}")
+            ok = False
+
+        # 2. Directories
+        for label, dpath in [
+            ("work_dir", self.work_dir),
+            ("output_dir", self.output_dir),
+            ("watch_dir", self.watch_dir),
+            ("final_dir", self.final_dir),
+        ]:
+            try:
+                if label in ("work_dir", "output_dir"):
+                    os.makedirs(dpath, exist_ok=True)
+                if os.path.isdir(dpath):
+                    _report("ok", f"Directory ({label})", dpath)
+                else:
+                    _report("warn", f"Directory ({label})", f"Not accessible right now: {dpath}")
+            except Exception as e:
+                _report("fail", f"Directory ({label})", str(e))
+                ok = False
+
+        # 3. FFmpeg capabilities (libplacebo, hevc_nvenc, Vulkan)
+        if os.path.isfile(self.ffmpeg_bin):
+            try:
+                ver_out = subprocess.check_output(
+                    [self.ffmpeg_bin, "-version"], text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
+                first_line = ver_out.splitlines()[0] if ver_out else "unknown"
+                _report("ok", "FFmpeg version", first_line)
+            except Exception as e:
+                _report("fail", "FFmpeg execution", str(e))
+                ok = False
+
+            try:
+                flt = subprocess.check_output(
+                    [self.ffmpeg_bin, "-hide_banner", "-filters"], text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
+                if "libplacebo" in flt:
+                    _report("ok", "FFmpeg filter: libplacebo", "HDR/Dolby Vision GPU tonemapping available")
+                else:
+                    _report("fail", "FFmpeg filter: libplacebo", "Missing! Install a full/gpl FFmpeg build with libplacebo.")
+                    ok = False
+            except Exception as e:
+                _report("fail", "FFmpeg filter probe", str(e))
+                ok = False
+
+            try:
+                enc = subprocess.check_output(
+                    [self.ffmpeg_bin, "-hide_banner", "-encoders"], text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
+                if "hevc_nvenc" in enc:
+                    _report("ok", "FFmpeg encoder: hevc_nvenc", "10-bit NVENC available")
+                else:
+                    _report("fail", "FFmpeg encoder: hevc_nvenc", "Missing NVIDIA NVENC support in FFmpeg.")
+                    ok = False
+            except Exception as e:
+                _report("fail", "FFmpeg encoder probe", str(e))
+                ok = False
+
+            vk_idx, vk_desc = self.detect_nvidia_vulkan_index()
+            self.vulkan_gpu_idx = vk_idx
+            if vk_desc:
+                _report("ok", "Vulkan GPU", f"vk:{vk_idx} ({vk_desc})")
+            else:
+                _report("warn", "Vulkan GPU", "No NVIDIA Vulkan device auto-detected; falling back to vk:0")
+
+        # 4. PyTorch CUDA + iw3 check
+        if os.path.isfile(self.python_bin) and os.path.isdir(self.nunif_dir):
+            probe_code = (
+                "import torch, iw3; "
+                "avail = torch.cuda.is_available(); "
+                "name = torch.cuda.get_device_name(0) if avail else 'None'; "
+                "vram = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 1) if avail else 0; "
+                "print(f'{avail}|{name}|{vram}')"
+            )
+            try:
+                res = subprocess.run(
+                    [self.python_bin, "-c", probe_code],
+                    cwd=self.nunif_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=30
+                )
+                if res.returncode == 0 and "|" in res.stdout:
+                    avail, name, vram = res.stdout.strip().splitlines()[-1].split("|")
+                    if avail == "True":
+                        _report("ok", "PyTorch CUDA + iw3", f"{name} ({vram} GB VRAM)")
+                        if float(vram) < 12.0 and int(self.batch_size) > 2:
+                            _report("warn", "VRAM hint", f"{vram} GB VRAM detected; consider setting batch_size=2 in config.json")
+                    else:
+                        _report("fail", "PyTorch CUDA", "CUDA not available in nunif Python environment")
+                        ok = False
+                else:
+                    _report("fail", "PyTorch / iw3 import", res.stderr.strip().splitlines()[-1] if res.stderr else "Unknown error")
+                    ok = False
+            except Exception as e:
+                _report("fail", "PyTorch / iw3 probe", str(e))
+                ok = False
+
+        # 5. Subtitle Edit
+        if os.path.isfile(self.se_exe):
+            _report("ok", "Subtitle Edit (nOCR)", self.se_exe)
+        elif self.auto_dl_se:
+            _report("warn", "Subtitle Edit (nOCR)", "Not installed yet (will auto-download on startup)")
+        else:
+            _report("warn", "Subtitle Edit (nOCR)", "Not found; PGS/VobSub OCR will be skipped")
+
+        if ok:
+            print("[PRE-FLIGHT] All required checks passed.\n")
+        else:
+            print("[PRE-FLIGHT] One or more required prerequisites are missing. Fix the [FAIL] items above.\n")
+        return ok
+
+    # =========================================================
+    # SETUP & HARDWARE HELPERS
+    # =========================================================
+    def detect_nvidia_vulkan_index(self):
+        cmd = [
+            self.ffmpeg_bin, "-hide_banner", "-v", "verbose", "-init_hw_device", "vulkan=vk",
+            "-f", "lavfi", "-i", "nullsrc=d=0.1", "-frames:v", "1", "-f", "null", "-"
+        ]
+        try:
+            res = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+            )
+            in_listing = False
+            for line in res.stderr.splitlines():
+                if "GPU listing:" in line:
+                    in_listing = True
+                    continue
+                if in_listing:
+                    m = re.search(r"\]\s+(\d+):\s+(.+)$", line)
+                    if not m:
+                        break
+                    idx, desc = m.group(1), m.group(2).strip()
+                    if any(k in desc.lower() for k in ("nvidia", "geforce", "rtx")):
+                        return idx, desc
+        except Exception:
+            pass
+        return "0", ""
+
+    def ensure_var_runner_script(self):
+        try:
+            with open(self.temp_var_runner, "w", encoding="utf-8") as f:
+                f.write(VAR_RUNNER_CODE)
+            return True
+        except Exception:
+            return False
+
+    def ensure_subtitle_tools(self):
+        if not self.auto_dl_se or os.path.exists(self.se_exe):
+            return
+        os.makedirs(self.se_dir, exist_ok=True)
+        zip_path = os.path.join(self.se_dir, "SE.zip")
+        print("[SETUP] Downloading Subtitle Edit Portable (nOCR)...")
+        try:
+            urllib.request.urlretrieve(SE_URL, zip_path)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(self.se_dir)
+            os.remove(zip_path)
+            print(" -> Subtitle Edit installed.")
+        except Exception as e:
+            print(f" -> [WARN] Failed to download Subtitle Edit: {e}")
+
+    def run_se_safe(self, cmd, timeout_sec=180):
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        except Exception:
+            return False
+        try:
+            proc.communicate(timeout=timeout_sec)
+            return proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+            )
+            return False
+
+    def ensure_vda_model(self):
+        os.makedirs(self.vda_checkpoint_dir, exist_ok=True)
+        if not os.path.exists(self.vda_checkpoint_path):
+            print("\n[VDA-SETUP] Downloading 'video_depth_anything_vitl.pth' (~1.35 GB)...")
+            tmp_download = self.vda_checkpoint_path + ".part"
+            try:
+                urllib.request.urlretrieve(VDA_MODEL_URL, tmp_download)
+                shutil.move(tmp_download, self.vda_checkpoint_path)
+                return True
+            except Exception as e:
+                print(f" -> [ERROR] VDA model download failed: {e}")
+                if os.path.exists(tmp_download):
+                    try:
+                        os.remove(tmp_download)
+                    except Exception:
+                        pass
+                return False
+        return True
+
+    # =========================================================
+    # FILE, PROBE & CLEANUP UTILITIES
+    # =========================================================
+    @staticmethod
+    def list_video_files(folder, ignore_temp=False):
+        if not os.path.exists(folder):
+            return []
+        out = []
+        try:
+            for entry in os.listdir(folder):
+                low = entry.lower()
+                if not low.endswith(VIDEO_EXTS):
+                    continue
+                if ignore_temp and (low.startswith("temp_") or low.startswith("_tmp_") or low.startswith("test_")):
+                    continue
+                full = os.path.join(folder, entry)
+                if os.path.isfile(full):
+                    out.append(full)
+        except Exception:
+            pass
+        return sorted(out)
+
+    @staticmethod
+    def background_move_to_final(source, destination):
+        base = os.path.basename(source)
+        part_dest = destination + ".part"
+        print(f"\n[TRANSFER] Moving {base} to final destination...")
+        try:
+            shutil.copy2(source, part_dest)
+            os.replace(part_dest, destination)
+            os.remove(source)
+            print(f"\n[TRANSFER] Completed: {base}")
+        except Exception as e:
+            print(f"\n[TRANSFER] Failed for {base}: {e}")
+            if os.path.exists(part_dest):
+                try:
+                    os.remove(part_dest)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def is_file_ready(filepath, wait_sec=5):
+        try:
+            s1 = os.stat(filepath)
+            if s1.st_size <= 0:
+                return False
+            time.sleep(wait_sec)
+            s2 = os.stat(filepath)
+            if s1.st_size != s2.st_size or s1.st_mtime != s2.st_mtime:
+                return False
+            with open(filepath, "rb+"):
+                pass
+            return True
+        except OSError:
+            return False
+
+    def get_video_duration(self, file_path):
+        cmd = [
+            self.ffprobe_bin, "-v", "error", "-select_streams", "V:0",
+            "-show_entries", "stream=duration:stream_tags=DURATION:format=duration",
+            "-of", "json", file_path
+        ]
+        try:
+            data = json.loads(subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL))
+            streams = data.get("streams", [])
+            if streams:
+                st = streams[0]
+                dur_str = st.get("duration")
+                if dur_str and dur_str != "N/A" and float(dur_str) > 0:
+                    return float(dur_str)
+                tags = st.get("tags", {}) or {}
+                tag_dur = tags.get("DURATION") or tags.get("duration")
+                if tag_dur and ":" in str(tag_dur):
+                    p = str(tag_dur).strip().split(":")
+                    if len(p) == 3:
+                        return int(p[0]) * 3600 + int(p[1]) * 60 + float(p[2])
+            fmt_dur = (data.get("format", {}) or {}).get("duration")
+            if fmt_dur and fmt_dur != "N/A" and float(fmt_dur) > 0:
+                return float(fmt_dur)
+        except Exception:
+            pass
+        return 0.0
+
+    def get_video_fps(self, file_path):
+        cmd = [
+            self.ffprobe_bin, "-v", "error", "-select_streams", "V:0",
+            "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+            "-of", "json", file_path
+        ]
+        try:
+            streams = json.loads(
+                subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            ).get("streams", [])
+            if streams:
+                st = streams[0]
+                for field in ("r_frame_rate", "avg_frame_rate"):
+                    out = str(st.get(field, "") or "").strip()
+                    if "/" in out:
+                        num, den = map(int, out.split("/"))
+                        if num > 0 and den > 0 and (10.0 <= (num / den) <= 125.0):
+                            return str(num) if den == 1 else f"{num}/{den}"
+                    elif out and (10.0 <= float(out) <= 125.0):
+                        return out
+        except Exception:
+            pass
+        return None
+
+    def get_video_dimensions(self, file_path):
+        cmd = [self.ffprobe_bin, "-v", "error", "-select_streams", "V:0", "-show_streams", "-of", "json", file_path]
+        try:
+            streams = json.loads(
+                subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            ).get("streams", [])
+            if streams:
+                st = streams[0]
+                w, h = int(st.get("width", 0) or 0), int(st.get("height", 0) or 0)
+                for sd in (st.get("side_data_list") or []):
+                    if "crop" in str(sd.get("side_data_type", "")).lower():
+                        cw = w - int(sd.get("crop_left", 0) or 0) - int(sd.get("crop_right", 0) or 0)
+                        ch = h - int(sd.get("crop_top", 0) or 0) - int(sd.get("crop_bottom", 0) or 0)
+                        if 0 < cw <= w and 0 < ch <= h and (cw < w or ch < h):
+                            print(f"    Container Clean-Aperture (clap) detected: {w}x{h} -> active {cw}x{ch}")
+                            w, h = cw, ch
+                        break
+                if w > 0 and h > 0:
+                    return w, h
+        except Exception:
+            pass
+        return 1920, 1080
+
+    def analyze_video(self, file_path):
+        is_4k, is_hdr, needs_recode, is_mvhevc = False, False, False, False
+        cmd = [self.ffprobe_bin, "-v", "error", "-select_streams", "V:0", "-show_streams", "-of", "json", file_path]
+        try:
+            streams = json.loads(
+                subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            ).get("streams", [])
+            if streams:
+                st = streams[0]
+                if int(st.get("width", 0) or 0) > 2560 or int(st.get("height", 0) or 0) > 1440:
+                    is_4k = True
+                codec = str(st.get("codec_name", "")).lower()
+                if "vc1" in codec or "mpeg2" in codec:
+                    needs_recode = True
+                profile = str(st.get("profile", "")).lower()
+                codec_tag = str(st.get("codec_tag_string", "")).lower()
+                trc = str(st.get("color_transfer", "")).lower()
+                primaries = str(st.get("color_primaries", "")).lower()
+                space = str(st.get("color_space", "")).lower()
+                side_data_str = json.dumps(st.get("side_data_list", [])).lower()
+                if "multiview" in profile or ("stereo3d" in side_data_str and "multiview" in side_data_str):
+                    is_mvhevc = True
+                if (
+                    trc in ("smpte2084", "arib-std-b67")
+                    or primaries == "bt2020"
+                    or codec_tag in ("dvh1", "dvhe", "dav1")
+                    or "ipt" in space
+                    or "dovi" in side_data_str
+                    or "dolby vision" in side_data_str
+                    or "hdr10" in side_data_str
+                ):
+                    is_hdr = True
+        except Exception:
+            pass
+        return is_4k, is_hdr, needs_recode, is_mvhevc
+
+    def probe_mvhevc_views(self, file_path):
+        cmd = [
+            self.ffmpeg_bin, "-hide_banner", "-v", "error", "-nostdin", "-i", file_path,
+            "-map", "0:V:0:vpos:left", "-map", "0:V:0:vpos:right", "-frames:v", "1", "-f", "null", "-"
+        ]
+        try:
+            if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL).returncode == 0:
+                return "0:V:0:vpos:left", "0:V:0:vpos:right", "vexu (vpos:left / vpos:right)"
+        except Exception:
+            pass
+        return "0:V:0:vidx:0", "0:V:0:vidx:1", "layer index (vidx:0 / vidx:1)"
+
+    @staticmethod
+    def pq_12bit_to_nits(pq_val):
+        e = max(0.0, min(1.0, float(pq_val) / 4095.0))
+        if e <= 0.0:
+            return 0.0
+        m1, m2 = 2610.0 / 16384.0, (2523.0 / 4096.0) * 128.0
+        c1, c2, c3 = 3424.0 / 4096.0, (2413.0 / 4096.0) * 32.0, (2392.0 / 4096.0) * 32.0
+        p = e ** (1.0 / m2)
+        return 10000.0 * ((max(p - c1, 0.0) / max(c2 - c3 * p, 1e-9)) ** (1.0 / m1))
+
+    def get_mvhevc_rpu_nits(self, file_path, orig_dur):
+        seek_t = min(120.0, max(5.0, orig_dur * 0.10)) if orig_dur > 10 else 0.0
+        cmd = [
+            self.ffprobe_bin, "-hide_banner", "-v", "warning", "-select_streams", "V:0",
+            "-read_intervals", f"{seek_t:.1f}%+#2", "-show_frames", file_path
+        ]
+        try:
+            res = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+            )
+            m = re.search(r"source_max_pq=(\d+)", res.stdout)
+            if m:
+                pq_code = int(m.group(1))
+                nits = self.pq_12bit_to_nits(pq_code)
+                if 10.0 <= nits <= 10000.0:
+                    return nits, pq_code
+        except Exception:
+            pass
+        return 48.0, 1787
+
+    def write_mvhevc_linear_shader(self, linear_gain):
+        glsl = (
+            "//!HOOK LINEAR\n//!BIND HOOKED\n//!DESC Dolby Vision P20 Reference Linear Exposure\n"
+            "vec4 hook() {\n    vec4 c = HOOKED_texOff(0);\n"
+            f"    vec3 rgb = max(c.rgb, vec3(0.0)) * {linear_gain:.6f};\n"
+            "    float m = max(max(rgb.r, rgb.g), rgb.b);\n"
+            "    if (m > 0.92) { rgb *= (1.0 - 0.08 * exp(-(m - 0.92) / 0.08)) / m; }\n"
+            "    c.rgb = rgb;\n    return c;\n}\n"
+        )
+        with open(self.temp_mvhevc_shader, "w", encoding="ascii") as f:
+            f.write(glsl)
+        return self.temp_mvhevc_shader.replace("\\", "/").replace(":", r"\:")
+
+    def clean_temp_subtitles(self):
+        for f in glob.glob(os.path.join(self.work_dir, "temp_sub_*")):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+    def clean_temp_files(self, keep_preprocessed=False, keep_silent_3d=False, keep_state=False):
+        files_to_remove = [self.temp_video_only, self.temp_var_runner, self.temp_mvhevc_shader]
+        if not keep_preprocessed:
+            files_to_remove.append(self.preprocessed_video)
+        if not keep_silent_3d:
+            files_to_remove.append(self.temp_silent_3d)
+        if not keep_state:
+            files_to_remove.append(self.temp_state_file)
+        for tmp_file in files_to_remove:
+            if os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
+        if not keep_silent_3d:
+            for f in glob.glob(os.path.join(self.work_dir, "_tmp_*")):
+                try:
+                    if os.path.isdir(f):
+                        shutil.rmtree(f, ignore_errors=True)
+                    else:
+                        os.remove(f)
+                except Exception:
+                    pass
+        self.clean_temp_subtitles()
+
+    @staticmethod
+    def remove_tag_cleanly(text, tag):
+        text = re.sub(rf"(?i)(?<![A-Za-z0-9]){tag}(?![A-Za-z0-9])", " ", text)
+        text = re.sub(r"\.\s*\.", ".", text)
+        text = re.sub(r"\.{2,}", ".", text)
+        text = re.sub(r"-\s*$", "", text)
+        return re.sub(r"\s+", " ", text).strip(" .-")
+
+    def strip_tags_from_title(self, name):
+        cleaned = os.path.splitext(name)[0]
+        for ext in VIDEO_EXTS:
+            while cleaned.lower().endswith(ext):
+                cleaned = cleaned[:-len(ext)].strip()
+        for tag in ("nocrop", "imax", "var", "mvhevc", "grain", "animation", "vda", "3d", "sbs", "hsbs", "fsbs", "mvc"):
+            cleaned = self.remove_tag_cleanly(cleaned, tag)
+        return cleaned
+
+    # =========================================================
+    # 3D SUBTITLE GENERATOR (SRT / ASS / PGS -> SBS ASS)
+    # =========================================================
+    @staticmethod
+    def convert_srt_to_3d_ass(srt_path, ass_path, width, height):
+        if not os.path.exists(srt_path):
+            return False
+        try:
+            with open(srt_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                srt_data = f.read().replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            return False
+
+        blocks = [b.strip() for b in re.split(r"\n\s*\n", srt_data.strip()) if b.strip()]
+        half_w, sub_depth_offset = width // 2, 6
+        left_margin_l, left_margin_r = sub_depth_offset * 2, half_w
+        right_margin_l, right_margin_r = half_w, sub_depth_offset * 2
+
+        ass_header = "\n".join([
+            "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}",
+            "WrapStyle: 0", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+            f"Style: DefaultLeft,Arial,75,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,50,100,0,0,1,3,1,2,{left_margin_l},{left_margin_r},80,1",
+            f"Style: DefaultRight,Arial,75,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,50,100,0,0,1,3,1,2,{right_margin_l},{right_margin_r},80,1",
+            "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+        ]) + "\n"
+
+        def srt_time_to_ass(t):
+            try:
+                t = t.strip().split()[0].replace(".", ",")
+                h, m, s_ms = t.split(":")
+                s, ms = s_ms.split(",")
+                total_cs = int(round((int(h) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")[:3]) / 1000.0) * 100))
+                ah, rem = divmod(total_cs, 360000)
+                am, rem = divmod(rem, 6000)
+                asec, acs = divmod(rem, 100)
+                return f"{ah}:{am:02d}:{asec:02d}.{acs:02d}"
+            except Exception:
+                return "0:00:00.00"
+
+        def clean_srt_markup(raw_text):
+            top_align = r"{\an8}" if re.search(r"\{\\an8\}", raw_text) else ""
+            raw_text = re.sub(r"\{[^}]*\}", "", raw_text)
+            for tag, rep in [
+                (r"<\s*i\s*>", r"{\i1}"), (r"<\s*/\s*i\s*>", r"{\i0}"),
+                (r"<\s*b\s*>", r"{\b1}"), (r"<\s*/\s*b\s*>", r"{\b0}"),
+                (r"<\s*u\s*>", r"{\u1}"), (r"<\s*/\s*u\s*>", r"{\u0}"),
+            ]:
+                raw_text = re.sub(rf"(?i){tag}", lambda _, r=rep: r, raw_text)
+            return (top_align + re.sub(r"<[^>]+>", "", raw_text)).strip()
+
+        events = []
+        for block in blocks:
+            lines = [line.strip() for line in block.split("\n") if line.strip()]
+            ts_idx = next((i for i, l in enumerate(lines) if "-->" in l), None)
+            if ts_idx is not None and len(lines) > ts_idx + 1:
+                times = lines[ts_idx].split("-->")
+                if len(times) == 2:
+                    start, end = srt_time_to_ass(times[0]), srt_time_to_ass(times[1])
+                    text = clean_srt_markup(r"\N".join(lines[ts_idx + 1:]))
+                    if text:
+                        events.append(f"Dialogue: 0,{start},{end},DefaultLeft,,0,0,0,,{text}")
+                        events.append(f"Dialogue: 0,{start},{end},DefaultRight,,0,0,0,,{text}")
+
+        if not events:
+            return False
+        try:
+            with open(ass_path, "w", encoding="utf-8-sig") as f:
+                f.write(ass_header + "\n".join(events))
+            return True
+        except Exception:
+            return False
+
+    def prepare_3d_subtitles(self, abs_input_video, v_width, v_height):
+        print(" -> [SUBTITLES] Checking for configured forced subtitle tracks...")
+        self.clean_temp_subtitles()
+        is_mkv_input = abs_input_video.lower().endswith(".mkv")
+        matched_tracks = {}
+
+        if is_mkv_input:
+            try:
+                res = subprocess.run(
+                    [self.mkvmerge_bin, "-J", abs_input_video],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
+                for track in json.loads(res.stdout).get("tracks", []):
+                    if track.get("type") != "subtitles":
+                        continue
+                    props = track.get("properties", {})
+                    lang = str(props.get("language", "")).strip().lower()
+                    ietf_p = str(props.get("language_ietf", "")).strip().lower().split("-")[0]
+                    t_name = str(props.get("track_name", "")).lower()
+                    if not (bool(props.get("forced_track", False)) or ("forced" in t_name)):
+                        continue
+                    for idx, prof in enumerate(self.subtitle_profiles):
+                        codes = [c.lower() for c in prof["iso_codes"]]
+                        if idx not in matched_tracks and (lang in codes or ietf_p in codes):
+                            matched_tracks[idx] = {
+                                "id": track["id"],
+                                "codec": str(track.get("codec", "")).lower(),
+                                "via": "mkv",
+                                "profile": prof,
+                            }
+            except Exception:
+                return [], False
+        else:
+            try:
+                cmd = [self.ffprobe_bin, "-v", "error", "-select_streams", "s", "-show_streams", "-of", "json", abs_input_video]
+                res = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+                for st in json.loads(res).get("streams", []):
+                    tags, disp = st.get("tags", {}) or {}, st.get("disposition", {}) or {}
+                    lang = str(tags.get("language", "")).strip().lower()
+                    lb = lang.split("-")[0]
+                    title = str(tags.get("title", "") or tags.get("handler_name", "")).lower()
+                    if not (bool(disp.get("forced", 0)) or ("forced" in title)):
+                        continue
+                    for idx, prof in enumerate(self.subtitle_profiles):
+                        codes = [c.lower() for c in prof["iso_codes"]]
+                        if idx not in matched_tracks and (lang in codes or lb in codes):
+                            matched_tracks[idx] = {
+                                "id": st["index"],
+                                "codec": str(st.get("codec_name", "")).lower(),
+                                "via": "ffmpeg",
+                                "profile": prof,
+                            }
+            except Exception:
+                return [], False
+
+        if not matched_tracks:
+            print("    No matching forced subtitles found. Keeping original subtitle tracks.")
+            return [], False
+
+        sub_mkv_args = []
+        default_assigned = False
+        for idx in sorted(matched_tracks.keys()):
+            track = matched_tracks[idx]
+            prof = track["profile"]
+            lang_code = prof["mkv_lang"]
+            track_title = prof["title"]
+            raw_base = os.path.join(self.work_dir, f"temp_sub_{idx}_raw")
+            srt_file = f"{raw_base}.srt"
+            ass_3d_file = os.path.join(self.work_dir, f"temp_sub_{idx}_3d.ass")
+
+            if track["via"] == "ffmpeg":
+                try:
+                    subprocess.run(
+                        [self.ffmpeg_bin, "-hide_banner", "-v", "error", "-y", "-nostdin",
+                         "-i", abs_input_video, "-map", f"0:{track['id']}", "-c:s", "srt", srt_file],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                    )
+                except Exception:
+                    continue
+            else:
+                codec = track["codec"]
+                ext = (
+                    "srt" if ("subrip" in codec or "srt" in codec)
+                    else ("ass" if ("ass" in codec or "ssa" in codec or "substation" in codec)
+                          else ("sub" if "vobsub" in codec else "sup"))
+                )
+                ext_file = f"{raw_base}.{ext}"
+                try:
+                    subprocess.run(
+                        [self.mkvextract_bin, "tracks", abs_input_video, f"{track['id']}:{ext_file}"],
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                    )
+                except Exception:
+                    continue
+                if ext == "ass" and os.path.exists(self.se_exe):
+                    self.run_se_safe([self.se_exe, "/convert", ext_file, "srt", "/RemoveFormatting"], timeout_sec=60)
+                elif ext != "srt" and os.path.exists(self.se_exe):
+                    print(f"    -> Running Subtitle Edit nOCR ({lang_code.upper()})...")
+                    self.run_se_safe([self.se_exe, "/convert", ext_file, "srt", "/ocrengine:nocr"], timeout_sec=180)
+
+            if os.path.exists(srt_file):
+                if self.convert_srt_to_3d_ass(srt_file, ass_3d_file, v_width, v_height) and os.path.exists(ass_3d_file):
+                    is_def = not default_assigned
+                    default_assigned = True
+                    sub_mkv_args.extend([
+                        "--language", f"0:{lang_code}",
+                        "--track-name", f"0:{track_title}",
+                        "--default-track", f"0:{'yes' if is_def else 'no'}",
+                        "--forced-track", "0:yes",
+                        ass_3d_file
+                    ])
+
+        if sub_mkv_args:
+            print("    3D SBS ASS softsubs generated.")
+            return sub_mkv_args, True
+        return [], False
+
+    # =========================================================
+    # SMART-CROP 3.0 + VAR / 1.43:1 IMAX-GT DETECTOR
+    # =========================================================
+    def detect_smart_crop(self, abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var, probe_shader_escaped=None):
+        force_narrow_imax = bool(is_imax)
+        if force_var and not is_hdr:
+            return None, is_imax, True, orig_w, orig_h
+
+        print(" -> [SMART-CROP] Scanning 24 sample points (VAR + Scope centering)...")
+        duration = orig_dur if orig_dur > 0 else self.get_video_duration(abs_input_video)
+        test_points = [duration * (0.06 + i * (0.86 / 23.0)) for i in range(24)] if duration > 300 else [max(0.0, duration / 2.0)]
+
+        point_crops = []
+        if is_hdr:
+            probe_w = 1920 if is_4k else orig_w
+            probe_h = max(2, int(round(orig_h * (probe_w / float(max(1, orig_w))) / 2.0)) * 2)
+            scale_back_x, scale_back_y = orig_w / float(max(1, probe_w)), orig_h / float(max(1, probe_h))
+            probe_hw = ["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"]
+            shader_opt = f"custom_shader_path='{probe_shader_escaped}':" if probe_shader_escaped else ""
+            lim = 20 if probe_shader_escaped else 24
+            probe_vf = (
+                f"libplacebo=w={probe_w}:h={probe_h}:{shader_opt}format=yuv420p:colorspace=bt709:"
+                "color_primaries=bt709:color_trc=bt709:range=pc:tonemapping=clip:apply_dolbyvision=1,"
+                f"gblur=sigma=2,cropdetect=limit={lim}:round=2:reset=0"
+            )
+        else:
+            scale_back_x, scale_back_y, probe_hw = 1.0, 1.0, []
+            probe_vf = "format=yuv420p,gblur=sigma=2,cropdetect=limit=24:round=4:reset=0"
+
+        for seek_time in test_points:
+            crop_cmd = (
+                [self.ffmpeg_bin, "-hide_banner", "-ss", f"{seek_time:.2f}"]
+                + probe_hw
+                + ["-i", abs_input_video, "-map", "0:V:0", "-frames:v", "6", "-sn", "-an", "-vf", probe_vf, "-f", "null", "-"]
+            )
+            try:
+                res = subprocess.run(crop_cmd, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+                crops = re.findall(r"crop=(\d+:\d+:\d+:\d+)", res.stderr)
+                if crops:
+                    pw, ph, px, py = map(int, crops[-1].split(":"))
+                    point_crops.append((
+                        int(round(pw * scale_back_x / 4.0)) * 4,
+                        int(round(ph * scale_back_y / 4.0)) * 4,
+                        int(round(px * scale_back_x / 2.0)) * 2,
+                        int(round(py * scale_back_y / 2.0)) * 2,
+                    ))
+            except Exception:
+                pass
+
+        if point_crops:
+            orig_w = max(orig_w, max(c[0] + c[2] for c in point_crops))
+            orig_h = max(orig_h, max(c[1] + c[3] for c in point_crops))
+
+        min_safe_height = min(860 if is_4k else 430, int(orig_h * 0.40))
+        min_safe_width = min(1800 if is_4k else 900, int(orig_w * 0.60))
+        min_bar_thickness = 24 if is_4k else 12
+        max_asym = 48 if is_4k else 24
+        var_min_diff = 96 if is_4k else 48
+
+        valid_crops = [c for c in point_crops if c[1] > min_safe_height and c[0] > min_safe_width]
+        if not valid_crops:
+            return None, is_imax, bool(force_var), orig_w, orig_h
+
+        fullscreen_hits = sum(
+            1 for cw, ch, cx, cy in valid_crops
+            if (orig_h - ch) < min_bar_thickness and (orig_w - cw) < min_bar_thickness
+        )
+        sym_barred_hits = 0
+        for cw, ch, cx, cy in valid_crops:
+            tb_top, tb_bot = cy, orig_h - (cy + ch)
+            lr_left, lr_right = cx, orig_w - (cx + cw)
+            is_sym_lb = (orig_h - ch) >= var_min_diff and tb_top >= min_bar_thickness and tb_bot >= min_bar_thickness and abs(tb_top - tb_bot) <= max_asym
+            is_sym_pb = (orig_w - cw) >= var_min_diff and lr_left >= min_bar_thickness and lr_right >= min_bar_thickness and abs(lr_left - lr_right) <= max_asym
+            if is_sym_lb or is_sym_pb:
+                sym_barred_hits += 1
+
+        if fullscreen_hits >= 1 and sym_barred_hits >= 2:
+            print(f"    Variable 16:9 IMAX (VAR) detected ({fullscreen_hits}x fullscreen / {sym_barred_hits}x barred). Preserving {orig_w}x{orig_h}.")
+            return None, is_imax, True, orig_w, orig_h
+
+        min_x = min(c[2] for c in valid_crops) & ~1
+        max_x2 = min(orig_w, max(c[2] + c[0] for c in valid_crops))
+        min_y = min(c[3] for c in valid_crops) & ~1
+        max_y2 = min(orig_h, max(c[3] + c[1] for c in valid_crops))
+        box_w, box_h = (max_x2 - min_x) & ~3, (max_y2 - min_y) & ~3
+
+        left_bar, right_bar = min_x, orig_w - max_x2
+        ar_box = box_w / float(max(1, box_h))
+        is_sym_pillar = (
+            box_h > 0 and ar_box < 1.75
+            and left_bar >= min_bar_thickness and right_bar >= min_bar_thickness
+            and abs(left_bar - right_bar) <= max_asym
+        )
+
+        # 1.43:1 IMAX-GT container -> center 16:9 crop around true 2.39:1 scope midpoint
+        if is_sym_pillar and not force_narrow_imax and 1.39 <= ar_box < 1.75:
+            h169 = int(round(box_w * 9.0 / 16.0)) & ~3
+            if 0 < h169 <= orig_h:
+                min_sc_bar = 160 if is_4k else 80
+                true_scope_pts = [
+                    c for c in valid_crops
+                    if 2.25 <= (box_w / float(max(1, c[1]))) <= 2.52
+                    and c[3] >= min_sc_bar and (orig_h - (c[3] + c[1])) >= min_sc_bar
+                ]
+                if true_scope_pts:
+                    centers = sorted(c[3] + c[1] // 2 for c in true_scope_pts)
+                    opt_center_y = centers[len(centers) // 2]
+                else:
+                    opt_center_y = orig_h // 2
+
+                x169 = ((orig_w - box_w) // 2) & ~1
+                y169 = max(0, min(orig_h - h169, opt_center_y - h169 // 2)) & ~1
+                detected_crop = f"{box_w}:{h169}:{x169}:{y169}"
+                print(f"    1.43:1 IMAX-GT container ({box_w}x{orig_h}, scope center Y={opt_center_y}) -> 16:9 crop: {detected_crop}")
+                return detected_crop, False, True, orig_w, orig_h
+
+        if force_var:
+            return None, is_imax, True, orig_w, orig_h
+        if is_sym_pillar:
+            is_imax = True
+
+        if is_imax:
+            if (orig_w - box_w) >= min_bar_thickness or (orig_h - box_h) >= min_bar_thickness:
+                cx_sym = ((orig_w - box_w) // 2) & ~1
+                cy_sym = ((orig_h - box_h) // 2) & ~1
+                detected_crop = f"{box_w}:{box_h}:{cx_sym}:{cy_sym}"
+                print(f"    Constant 4:3/pillarbox borders detected -> symmetric crop: {detected_crop}")
+                return detected_crop, is_imax, False, orig_w, orig_h
+            return None, is_imax, False, orig_w, orig_h
+        else:
+            if (orig_h - box_h) >= min_bar_thickness:
+                cy_sym = ((orig_h - box_h) // 2) & ~1
+                detected_crop = f"{orig_w}:{box_h}:0:{cy_sym}"
+                print(f"    Constant horizontal letterbox detected -> symmetric crop: {detected_crop}")
+                return detected_crop, is_imax, False, orig_w, orig_h
+            return None, is_imax, False, orig_w, orig_h
+
+    # =========================================================
+    # NATIVE 4K MV-HEVC (DOLBY VISION PROFILE 20) -> FULL-SBS
+    # =========================================================
+    def render_mvhevc_to_sbs(
+        self, abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
+        apply_denoise, final_crf, rpu_nits=48.0, rpu_pq=1787, shader_path_escaped=None
+    ):
+        left_spec, right_spec, view_label = self.probe_mvhevc_views(abs_input_video)
+        print(f" -> [MV-HEVC] Stereoscopic views detected via {view_label}")
+
+        if detected_crop:
+            cw, ch, cx, cy = map(int, detected_crop.split(":"))
+            act_w, act_h = cw, ch
+            crop_opts_pl = f"crop_x={cx}:crop_y={cy}:crop_w={cw}:crop_h={ch}:"
+            crop_prefix_sdr = f"crop={cw}:{ch}:{cx}:{cy},"
+        else:
+            act_w, act_h, crop_opts_pl, crop_prefix_sdr = orig_w, orig_h, "", ""
+
+        scale_factor = min(1920.0 / max(1, act_w), 1080.0 / max(1, act_h))
+        if act_w >= 1920 or act_h >= 1080:
+            scale_factor = min(1.0, scale_factor)
+        target_w = max(4, int(round((act_w * scale_factor) / 4.0)) * 4)
+        target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
+
+        pad_x = (1920 - target_w) // 2 if (not is_var_imax and target_h > 0 and (target_w / float(target_h)) < 1.75 and target_w < 1920) else 0
+        eye_pad_post = f",pad=1920:{target_h}:{pad_x}:0:color=black" if pad_x > 0 else ""
+        sbs_out_w = 3840 if pad_x > 0 else (target_w * 2)
+        denoise_post = ",hqdn3d=2:1.5:3:2.25" if apply_denoise else ""
+
+        if is_hdr:
+            if rpu_nits <= 203.0 and shader_path_escaped:
+                linear_gain = 203.0 / max(10.0, rpu_nits)
+                print(f" -> [MV-HEVC RPU] source_max_pq={rpu_pq} ({rpu_nits:.1f} nits) -> 32-bit linear shader ({linear_gain:.3f}x -> 203 nits)")
+                eye_pl = (
+                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:downscaler=spline36:"
+                    f"custom_shader_path='{shader_path_escaped}':format=yuv420p10le:colorspace=bt709:"
+                    "color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=clip:"
+                    "gamut_mode=relative:deband=1:apply_dolbyvision=1"
+                )
+            else:
+                print(f" -> [MV-HEVC HDR] {rpu_nits:.0f} nits detected -> BT.2390 tonemapping")
+                eye_pl = (
+                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:downscaler=spline36:"
+                    "format=yuv420p10le:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:"
+                    "tonemapping=bt.2390:peak_detect=1:gamut_mode=relative:deband=1:apply_dolbyvision=1"
+                )
+
+            print(f" -> [VULKAN] Rendering dual-eye L/R + hstack -> {sbs_out_w}x{target_h}...")
+            fc_graph = f"[{left_spec}]{eye_pl}{eye_pad_post}[l];[{right_spec}]{eye_pl}{eye_pad_post}[r];[l][r]hstack=inputs=2{denoise_post},setsar=1[vout]"
+            hw_args = ["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"]
+        else:
+            fc_graph = (
+                f"[{left_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[l];"
+                f"[{right_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[r];"
+                f"[l][r]hstack=inputs=2{denoise_post},setsar=1[vout]"
+            )
+            hw_args = []
+
+        mv_cmd = (
+            [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
+            + hw_args
+            + [
+                "-threads", "0", "-i", abs_input_video, "-filter_complex", fc_graph, "-map", "[vout]",
+                "-map_metadata", "-1", "-bsf:v", "filter_units=remove_types=39|40",
+                "-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+                "-cq", final_crf, "-b:v", "0",
+                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+                "-fps_mode", "passthrough", "-an", "-sn", self.temp_silent_3d
+            ]
+        )
+        try:
+            subprocess.run(mv_cmd, check=True, stdin=subprocess.DEVNULL)
+            print("[OK] Native MV-HEVC Full-SBS render completed.")
+            return True
+        except subprocess.CalledProcessError:
+            print("[ERROR] MV-HEVC rendering failed.")
+            if os.path.exists(self.temp_silent_3d):
+                try:
+                    os.remove(self.temp_silent_3d)
+                except Exception:
+                    pass
+            return False
+
+    # =========================================================
+    # MAIN PER-MOVIE PIPELINE
+    # =========================================================
+    def process_single_movie(
+        self, abs_input_video, abs_output_file, apply_denoise, prep_crf, final_crf,
+        divergence, depth_model, resolution, apply_crop, is_imax, force_var, force_mvhevc, batch_size
+    ):
+        if not force_mvhevc and depth_model == "VDA_L" and not self.ensure_vda_model():
+            return False
+
+        resume_preprocessing, resume_3d_rendering = False, False
+        orig_dur = self.get_video_duration(abs_input_video)
+        orig_fps = self.get_video_fps(abs_input_video)
+        clean_movie_title = self.strip_tags_from_title(os.path.basename(abs_input_video))
+
+        current_prep_sig = {"crop": apply_crop, "imax": is_imax, "var": force_var, "mvhevc": force_mvhevc, "grain": apply_denoise, "ver": 16}
+        current_render_sig = {"div": divergence, "model": depth_model, "res": resolution, "crf": final_crf, "var": force_var, "mvhevc": force_mvhevc, "ver": 16}
+
+        same_prep, same_render, saved_detected_var = False, False, False
+        if os.path.exists(self.temp_state_file):
+            try:
+                with open(self.temp_state_file, "r", encoding="utf-8") as f:
+                    saved_state = json.load(f)
+                if saved_state.get("title") == clean_movie_title:
+                    saved_detected_var = bool(saved_state.get("detected_var", False))
+                    if saved_state.get("prep_sig") == current_prep_sig:
+                        same_prep = True
+                        if saved_state.get("render_sig") == current_render_sig:
+                            same_render = True
+            except Exception:
+                pass
+
+        if os.path.exists(self.temp_silent_3d):
+            silent_dur = self.get_video_duration(self.temp_silent_3d)
+            if same_render and orig_dur > 0 and silent_dur > 0 and abs(orig_dur - silent_dur) < 5.0:
+                print(" -> [RESUME] 3D render already complete. Jumping to step [3/4].")
+                resume_3d_rendering = True
+            else:
+                try:
+                    os.remove(self.temp_silent_3d)
+                except Exception:
+                    pass
+
+        if not resume_3d_rendering and not force_mvhevc and os.path.exists(self.preprocessed_video):
+            temp_dur = self.get_video_duration(self.preprocessed_video)
+            if same_prep and orig_dur > 0 and temp_dur > 0 and abs(orig_dur - temp_dur) < 5.0:
+                print(" -> [RESUME] Pre-processing already complete. Skipping step [1/4].")
+                resume_preprocessing = True
+            else:
+                try:
+                    os.remove(self.preprocessed_video)
+                except Exception:
+                    pass
+
+        self.clean_temp_files(keep_preprocessed=resume_preprocessing, keep_silent_3d=resume_3d_rendering, keep_state=True)
+
+        def _save_state(detected_var_flag):
+            try:
+                with open(self.temp_state_file, "w", encoding="utf-8") as f:
+                    json.dump({
+                        "title": clean_movie_title,
+                        "prep_sig": current_prep_sig,
+                        "render_sig": current_render_sig,
+                        "detected_var": bool(detected_var_flag),
+                    }, f, indent=2)
+            except Exception:
+                pass
+
+        is_var_imax = bool(force_var or (resume_preprocessing and saved_detected_var))
+        _save_state(is_var_imax)
+        source_for_rendering = abs_input_video
+
+        if not resume_3d_rendering:
+            print("\n[1/4] Analyzing video stream (resolution, HDR/DoVi, multiview, codec)...")
+            is_4k, is_hdr, needs_recode, detected_mvhevc = self.analyze_video(abs_input_video)
+            is_mvhevc_mode = bool(force_mvhevc or detected_mvhevc)
+
+            if is_mvhevc_mode:
+                orig_w, orig_h = self.get_video_dimensions(abs_input_video)
+                print(f" -> MV-HEVC 3D source detected: {orig_w}x{orig_h} | HDR/DoVi: {is_hdr}")
+                rpu_nits, rpu_pq, mv_shader_esc = 48.0, 1787, None
+                if is_hdr:
+                    rpu_nits, rpu_pq = self.get_mvhevc_rpu_nits(abs_input_video, orig_dur)
+                    if rpu_nits <= 203.0:
+                        mv_shader_esc = self.write_mvhevc_linear_shader(203.0 / max(10.0, rpu_nits))
+
+                detected_crop = None
+                if apply_crop or force_var:
+                    detected_crop, is_imax, is_var_imax, orig_w, orig_h = self.detect_smart_crop(
+                        abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var, probe_shader_escaped=mv_shader_esc
+                    )
+                _save_state(is_var_imax)
+                print("\n[2/4] Starting direct MV-HEVC -> Full-SBS GPU conversion (skipping AI depth)...")
+                if not self.render_mvhevc_to_sbs(
+                    abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
+                    apply_denoise, final_crf, rpu_nits=rpu_nits, rpu_pq=rpu_pq, shader_path_escaped=mv_shader_esc
+                ):
+                    return False
+            else:
+                if resume_preprocessing:
+                    needs_preprocessing, detected_crop, orig_w, orig_h = True, None, 1920, 1080
+                else:
+                    orig_w, orig_h = self.get_video_dimensions(abs_input_video)
+                    print(f" -> Source resolution: {orig_w}x{orig_h} | 4K: {is_4k} | HDR/DoVi: {is_hdr}")
+                    detected_crop = None
+                    if apply_crop or force_var:
+                        detected_crop, is_imax, is_var_imax, orig_w, orig_h = self.detect_smart_crop(
+                            abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var
+                        )
+                    _save_state(is_var_imax)
+                    needs_preprocessing = is_4k or is_hdr or needs_recode or apply_denoise or (is_imax and not is_var_imax) or bool(detected_crop)
+
+                if needs_preprocessing:
+                    source_for_rendering = self.preprocessed_video
+                    if not resume_preprocessing:
+                        if detected_crop:
+                            cw, ch, cx, cy = map(int, detected_crop.split(":"))
+                            act_w, act_h, crop_opts = cw, ch, f"crop_w={cw}:crop_h={ch}:crop_x={cx}:crop_y={cy}:"
+                        else:
+                            act_w, act_h, crop_opts = orig_w, orig_h, ""
+
+                        scale_factor = min(1920.0 / max(1, act_w), 1080.0 / max(1, act_h))
+                        if act_w >= 1920 or act_h >= 1080:
+                            scale_factor = min(1.0, scale_factor)
+                        target_w = max(4, int(round((act_w * scale_factor) / 4.0)) * 4)
+                        target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
+
+                        vf_filters = []
+                        if is_hdr:
+                            placebo_fmt = "yuv420p10le" if apply_denoise else "p010le"
+                            print(f"    Starting GPU tonemapping pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo -> {target_w}x{target_h})...")
+                            vf_filters.append(
+                                f"libplacebo={crop_opts}w={target_w}:h={target_h}:downscaler=spline36:"
+                                f"format={placebo_fmt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:"
+                                "range=tv:tonemapping=bt.2390:gamut_mode=perceptual:deband=1:peak_detect=1:apply_dolbyvision=1"
+                            )
+                            vf_filters.append("setsar=1")
+                        else:
+                            if detected_crop:
+                                vf_filters.append(f"crop={detected_crop}")
+                            vf_filters.extend(["format=yuv420p10le", f"scale={target_w}:{target_h}:flags=lanczos", "setsar=1"])
+
+                        if apply_denoise:
+                            vf_filters.append("hqdn3d=2:1.5:3:2.25")
+
+                        hw_args = (
+                            (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if is_hdr else [])
+                            + (["-hwaccel", "cuda"] if not needs_recode else [])
+                        )
+                        prep_cmd = [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"] + hw_args + [
+                            "-i", abs_input_video, "-map", "0:V:0", "-vf", ",".join(vf_filters), "-map_metadata", "-1",
+                            "-bsf:v", "filter_units=remove_types=39|40",
+                            "-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                            "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+                            "-cq", prep_crf, "-b:v", "0",
+                            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+                            "-fps_mode", "passthrough", "-an", "-sn", self.preprocessed_video
+                        ]
+                        try:
+                            subprocess.run(prep_cmd, check=True, stdin=subprocess.DEVNULL)
+                        except subprocess.CalledProcessError:
+                            if os.path.exists(self.preprocessed_video):
+                                try:
+                                    os.remove(self.preprocessed_video)
+                                except Exception:
+                                    pass
+                            return False
+                else:
+                    print(" -> Standard 1080p SDR detected. Bypassing pre-processing.")
+
+                if source_for_rendering == abs_input_video:
+                    try:
+                        subprocess.run(
+                            [self.ffmpeg_bin, "-hide_banner", "-v", "warning", "-y", "-nostdin",
+                             "-i", abs_input_video, "-map", "0:V:0", "-c:v", "copy", self.temp_video_only],
+                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                        )
+                        source_for_rendering = self.temp_video_only
+                    except Exception:
+                        return False
+
+                src_w, src_h = self.get_video_dimensions(source_for_rendering)
+                use_pillarbox_pad = (not is_var_imax and src_h > 0 and (src_w / src_h) < 1.75)
+
+                print(f"\n[2/4] Starting iw3 3D rendering (CRF {final_crf}, Div {divergence}, Model {depth_model}, Res {resolution}, Batch {batch_size})...")
+                iw3_entry = [self.python_bin, self.temp_var_runner] if (is_var_imax and self.ensure_var_runner_script()) else [self.python_bin, "-m", "iw3"]
+                iw3_command = iw3_entry + [
+                    "-i", source_for_rendering, "-o", self.temp_silent_3d,
+                    "--method", "row_flow_v3", "--divergence", divergence, "--depth-model", depth_model,
+                    "--resolution", resolution, "--batch-size", batch_size, "--max-workers", self.max_workers,
+                    "--max-fps", "128", "--colorspace", "bt709", "--depth-aa", "--edge-dilation", "2", "1",
+                    "--ema-normalize", "--ema-decay", "0.85", "--ema-buffer", "45",
+                    "--scene-detect", "--video-codec", "hevc_nvenc", "--pix-fmt", "yuv420p10le",
+                    "--preset", "p7", "--crf", final_crf, "--yes"
+                ]
+                if use_pillarbox_pad:
+                    iw3_command.extend(["--pad-mode", "16:9"])
+
+                try:
+                    subprocess.run(iw3_command, cwd=self.nunif_dir, check=True, stdin=subprocess.DEVNULL)
+                    print("[OK] 3D rendering completed.")
+                except subprocess.CalledProcessError:
+                    return False
+
+        print("\n[3/4] Preparing 3D subtitles & muxing final MKV...")
+        w, h = self.get_video_dimensions(self.temp_silent_3d)
+        d_width, d_height = w, h * 2
+        sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height)
+
+        def _build_mux_cmd(drop_input_subs=False):
+            cmd = [self.mkvmerge_bin, "-o", abs_output_file, "--title", clean_movie_title, "--video-tracks", "0"]
+            if orig_fps:
+                cmd.extend(["--default-duration", f"0:{orig_fps}p", "--fix-bitstream-timing-information", "0:1"])
+            cmd.append(self.temp_silent_3d)
+            if strip_orig_subs or drop_input_subs:
+                cmd.append("--no-subtitles")
+            cmd.extend(["--no-video", "--no-buttons", abs_input_video])
+            if sub_mkv_args:
+                cmd.extend(sub_mkv_args)
+            return cmd
+
+        try:
+            res = subprocess.run(_build_mux_cmd(False), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            if res.returncode >= 2 and not strip_orig_subs:
+                res = subprocess.run(_build_mux_cmd(True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            if res.returncode >= 2:
+                print("\n[ERROR] mkvmerge failed to mux audio/subtitles.")
+                return False
+        except Exception:
+            return False
+
+        print("\n[4/4] Setting 2D-passthrough Full-SBS display geometry & stripping stereo-mode flags...")
+        mkv_set_cmd = [
+            self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1",
+            "--set", "display-unit=0", "--set", f"display-width={d_width}", "--set", f"display-height={d_height}"
+        ]
+        mkv_del_stereo_cmd = [self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1", "--delete", "stereo-mode"]
+
+        for attempt in range(3):
+            try:
+                subprocess.run(mkv_set_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                subprocess.run(mkv_del_stereo_cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                self.clean_temp_files()
+                print(f"[SUCCESS] Output generated: {abs_output_file}")
+                return True
+            except Exception as e:
+                if attempt < 2:
+                    time.sleep(2)
+                else:
+                    print(f"\n[ERROR] Failed to write MKV header metadata: {e}")
+                    return False
+
+    # =========================================================
+    # WATCH-FOLDER LOOP
+    # =========================================================
+    def run_watch_loop(self):
+        for d in (self.work_dir, self.failed_local_dir, self.output_dir):
+            os.makedirs(d, exist_ok=True)
+
+        self.ensure_subtitle_tools()
+        self.clean_temp_files(keep_preprocessed=True, keep_silent_3d=True, keep_state=True)
+        print(f"\n[WATCH] Waiting for media files ({', '.join(VIDEO_EXTS)}) in: {self.watch_dir}  (CTRL+C to stop)")
+
+        try:
+            while True:
+                c_videos = [f for f in self.list_video_files(self.work_dir, ignore_temp=True) if f not in self.failed_files]
+                if c_videos:
+                    input_video_c = c_videos[0]
+                    filename = os.path.basename(input_video_c)
+                    source_video_nas = os.path.join(self.watch_dir, filename)
+                    print(f"\n[QUEUE] Resuming local file in work_dir: {filename}")
+                else:
+                    e_videos = [f for f in self.list_video_files(self.watch_dir, ignore_temp=True) if f not in self.failed_files]
+                    if not e_videos:
+                        time.sleep(10)
+                        continue
+                    source_video_nas = e_videos[0]
+                    filename = os.path.basename(source_video_nas)
+                    if not self.is_file_ready(source_video_nas):
+                        time.sleep(5)
+                        continue
+
+                    print("\n" + "=" * 70)
+                    print(f" NEW MOVIE DETECTED: {filename}")
+                    print("=" * 70)
+                    input_video_c = os.path.join(self.work_dir, filename)
+                    try:
+                        shutil.move(source_video_nas, input_video_c)
+                    except Exception:
+                        self.failed_files.add(source_video_nas)
+                        continue
+
+                base_name = os.path.splitext(filename)[0]
+                for ext in VIDEO_EXTS:
+                    while base_name.lower().endswith(ext):
+                        base_name = base_name[:-len(ext)].strip()
+
+                use_denoise, use_crop, use_imax, use_var, use_mvhevc = False, True, False, False, False
+                prep_crf, use_crf, use_divergence = self.prep_crf, self.final_crf, self.divergence
+                use_model, use_resolution, use_batch = self.depth_model, self.resolution, self.batch_size
+
+                if re.search(r"(?i)(?<![A-Za-z0-9])mvhevc(?![A-Za-z0-9])", base_name):
+                    use_mvhevc = True
+                    print("[TAG] 'mvhevc' -> Direct 4K MV-HEVC (Dolby Vision P20) Full-SBS mode")
+                    base_name = self.remove_tag_cleanly(base_name, "mvhevc")
+                if re.search(r"(?i)(?<![A-Za-z0-9])nocrop(?![A-Za-z0-9])", base_name):
+                    use_crop = False
+                    print("[TAG] 'nocrop' -> Auto-crop disabled")
+                    base_name = self.remove_tag_cleanly(base_name, "nocrop")
+                if re.search(r"(?i)(?<![A-Za-z0-9])imax(?![A-Za-z0-9])", base_name):
+                    use_imax = True
+                    print("[TAG] 'imax' -> Constant 4:3 / pillarbox mode")
+                    base_name = self.remove_tag_cleanly(base_name, "imax")
+                if re.search(r"(?i)(?<![A-Za-z0-9])var(?![A-Za-z0-9])", base_name):
+                    use_var = True
+                    print("[TAG] 'var' -> Variable aspect ratio IMAX mode")
+                    base_name = self.remove_tag_cleanly(base_name, "var")
+                if re.search(r"(?i)(?<![A-Za-z0-9])grain(?![A-Za-z0-9])", base_name):
+                    use_denoise = True
+                    print("[TAG] 'grain' -> Post-scale hqdn3d denoiser enabled")
+                    base_name = self.remove_tag_cleanly(base_name, "grain")
+                if re.search(r"(?i)(?<![A-Za-z0-9])animation(?![A-Za-z0-9])", base_name):
+                    use_divergence = self.anim_divergence
+                    print(f"[TAG] 'animation' -> Divergence set to {use_divergence}")
+                    base_name = self.remove_tag_cleanly(base_name, "animation")
+                if re.search(r"(?i)(?<![A-Za-z0-9])vda(?![A-Za-z0-9])", base_name):
+                    use_model, use_resolution, use_batch = "VDA_L", self.vda_resolution, self.vda_batch_size
+                    print(f"[TAG] 'vda' -> Video Depth Anything Large (Res {use_resolution}, Batch {use_batch})")
+                    base_name = self.remove_tag_cleanly(base_name, "vda")
+
+                for kodi_tag in ("3d", "sbs", "hsbs", "fsbs", "mvc"):
+                    base_name = self.remove_tag_cleanly(base_name, kodi_tag)
+
+                suffix_str = f" {self.output_suffix}" if self.output_suffix else ""
+                output_video_staged = os.path.join(self.output_dir, f"{base_name}{suffix_str}.mkv")
+
+                success = self.process_single_movie(
+                    input_video_c, output_video_staged, use_denoise, prep_crf, use_crf,
+                    use_divergence, use_model, use_resolution, use_crop, use_imax, use_var, use_mvhevc, use_batch
+                )
+
+                if success and os.path.exists(output_video_staged):
+                    try:
+                        os.remove(input_video_c)
+                    except Exception:
+                        pass
+
+                    next_videos = [f for f in self.list_video_files(self.watch_dir, ignore_temp=True) if f not in self.failed_files]
+                    if next_videos and self.is_file_ready(next_videos[0]):
+                        next_filename = os.path.basename(next_videos[0])
+                        print(f"\n[PREFETCH] Staging next movie -> work_dir ({next_filename})...")
+                        try:
+                            shutil.move(next_videos[0], os.path.join(self.work_dir, next_filename))
+                        except Exception:
+                            pass
+
+                    if self.active_transfer_thread is not None and self.active_transfer_thread.is_alive():
+                        self.active_transfer_thread.join()
+
+                    final_dest = os.path.join(self.final_dir, os.path.basename(output_video_staged))
+                    self.active_transfer_thread = threading.Thread(
+                        target=self.background_move_to_final, args=(output_video_staged, final_dest)
+                    )
+                    self.active_transfer_thread.start()
+                else:
+                    print(f"\n[ABORT] Processing failed for {filename}")
+                    moved_away = False
+                    try:
+                        shutil.move(input_video_c, source_video_nas)
+                        self.failed_files.add(source_video_nas)
+                        moved_away = True
+                    except Exception:
+                        fallback_path = os.path.join(self.failed_local_dir, filename)
+                        try:
+                            shutil.move(input_video_c, fallback_path)
+                            moved_away = True
+                        except Exception:
+                            pass
+                    if not moved_away:
+                        self.failed_files.add(input_video_c)
+                    self.clean_temp_files(keep_preprocessed=True, keep_silent_3d=True, keep_state=True)
+
+                print(f"\n[WATCH] Waiting for next file in {self.watch_dir} (CTRL+C to stop)")
+                time.sleep(5)
+
+        except KeyboardInterrupt:
+            print("\n[EXIT] CTRL+C received. Shutting down cleanly...")
+            if self.active_transfer_thread is not None and self.active_transfer_thread.is_alive():
+                print("[EXIT] Waiting for background transfer to finish...")
+                self.active_transfer_thread.join()
+            print("[EXIT] Done.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=APP_BANNER)
+    parser.add_argument("-c", "--config", default=DEFAULT_CONFIG_PATH, help="Path to config.json")
+    parser.add_argument("--check", action="store_true", help="Run prerequisite checks only and exit")
+    args = parser.parse_args()
+
+    print("=" * 70)
+    print(f" {APP_BANNER}")
+    print("=" * 70)
+
+    cfg = load_config(args.config)
+    pipeline = Cinema3DPipeline(cfg)
+
+    ok = pipeline.check_prerequisites(verbose=True)
+    if args.check:
+        sys.exit(0 if ok else 1)
+    if not ok:
+        print("[ABORT] Fix missing prerequisites before running the pipeline.")
+        sys.exit(1)
+
+    pipeline.run_watch_loop()
+
+
+if __name__ == "__main__":
+    main()
