@@ -676,8 +676,8 @@ class Cinema3DPipeline:
         else:
             print("[PRE-FLIGHT] One or more required prerequisites are missing. Fix the [FAIL] items above.\n")
         return ok
-
-    # =========================================================
+        
+     # =========================================================
     # SETUP & HARDWARE HELPERS
     # =========================================================
     def detect_nvidia_vulkan_index(self):
@@ -1055,7 +1055,7 @@ class Cinema3DPipeline:
     # 3D SUBTITLE GENERATOR (RESOLUTION-AWARE FOR 1080p & 4KMAX)
     # =========================================================
     @staticmethod
-    def convert_srt_to_3d_ass(srt_path, ass_path, width, height):
+    def convert_srt_to_3d_ass(srt_path, ass_path, width, height, native_aspect=False):
         if not os.path.exists(srt_path):
             return False
         try:
@@ -1065,9 +1065,11 @@ class Cinema3DPipeline:
             return False
 
         blocks = [b.strip() for b in re.split(r"\n\s*\n", srt_data.strip()) if b.strip()]
-        scale_ui = max(0.5, width / 3840.0)
+        scale_x = max(0.5, width / 3840.0)
+        scale_ui = max(0.5, (width / 2.0) / 3840.0) if native_aspect else scale_x
+        ass_scale_x = 100 if native_aspect else 50
         half_w = width // 2
-        sub_depth_offset = max(2, int(round(6 * scale_ui)))
+        sub_depth_offset = max(2, int(round(6 * scale_x)))
         font_size = max(24, int(round(75 * scale_ui)))
         outline_w = max(1, int(round(3 * scale_ui)))
         shadow_w = max(1, int(round(1 * scale_ui)))
@@ -1080,8 +1082,8 @@ class Cinema3DPipeline:
             "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}",
             "WrapStyle: 0", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            f"Style: DefaultLeft,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,50,100,0,0,1,{outline_w},{shadow_w},2,{left_margin_l},{left_margin_r},{margin_v},1",
-            f"Style: DefaultRight,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,50,100,0,0,1,{outline_w},{shadow_w},2,{right_margin_l},{right_margin_r},{margin_v},1",
+            f"Style: DefaultLeft,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,{ass_scale_x},100,0,0,1,{outline_w},{shadow_w},2,{left_margin_l},{left_margin_r},{margin_v},1",
+            f"Style: DefaultRight,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,{ass_scale_x},100,0,0,1,{outline_w},{shadow_w},2,{right_margin_l},{right_margin_r},{margin_v},1",
             "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
         ]) + "\n"
 
@@ -1131,7 +1133,7 @@ class Cinema3DPipeline:
         except Exception:
             return False
 
-    def prepare_3d_subtitles(self, abs_input_video, v_width, v_height):
+    def prepare_3d_subtitles(self, abs_input_video, v_width, v_height, native_aspect=False):
         print(" -> [SUBTITLES] Checking for configured forced subtitle tracks...")
         self.clean_temp_subtitles()
         is_mkv_input = abs_input_video.lower().endswith(".mkv")
@@ -1230,7 +1232,7 @@ class Cinema3DPipeline:
                     self.run_se_safe([self.se_exe, "/convert", ext_file, "srt", "/ocrengine:nocr"], timeout_sec=180)
 
             if os.path.exists(srt_file):
-                if self.convert_srt_to_3d_ass(srt_file, ass_3d_file, v_width, v_height) and os.path.exists(ass_3d_file):
+                if self.convert_srt_to_3d_ass(srt_file, ass_3d_file, v_width, v_height, native_aspect=native_aspect) and os.path.exists(ass_3d_file):
                     is_def = not default_assigned
                     default_assigned = True
                     sub_mkv_args.extend([
@@ -1387,7 +1389,7 @@ class Cinema3DPipeline:
     # =========================================================
     def render_mvhevc_to_sbs(
         self, abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-        apply_denoise, final_crf, use_4kmax=False, rpu_nits=48.0, rpu_pq=1787, shader_path_escaped=None
+        apply_denoise, final_crf, use_4kmax=False, rpu_nits=48.0, rpu_pq=1787, shader_path_escaped=None, orig_fps=None
     ):
         left_spec, right_spec, view_label = self.probe_mvhevc_views(abs_input_video)
         print(f" -> [MV-HEVC] Stereoscopic views detected via {view_label}")
@@ -1443,15 +1445,41 @@ class Cinema3DPipeline:
             hw_args = []
 
         lookahead = "16" if use_4kmax else "32"
+        nvenc_tier_args = []
+        nvenc_rate_args = []
+        if use_4kmax:
+            fps_val = 24.0
+            if orig_fps:
+                try:
+                    if "/" in str(orig_fps):
+                        n, d = map(float, str(orig_fps).split("/"))
+                        if d > 0:
+                            fps_val = n / d
+                    else:
+                        fps_val = float(orig_fps)
+                except Exception:
+                    fps_val = 24.0
+            gop_2s = str(max(24, int(round(fps_val * 2.0))))
+            print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
+            nvenc_tier_args = ["-tier", "high"]
+            nvenc_rate_args = ["-rc", "vbr", "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s]
+
         mv_cmd = (
             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
             + hw_args
             + [
                 "-threads", "0", "-i", abs_input_video, "-filter_complex", fc_graph, "-map", "[vout]",
                 "-map_metadata", "-1", "-bsf:v", "filter_units=remove_types=39|40",
-                "-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                "-c:v", "hevc_nvenc", "-profile:v", "main10",
+            ]
+            + nvenc_tier_args
+            + [
+                "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
                 "-rc-lookahead", lookahead, "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
                 "-cq", final_crf, "-b:v", "0",
+            ]
+            + nvenc_rate_args
+            + [
                 "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
                 "-fps_mode", "passthrough", "-an", "-sn", self.temp_silent_3d
             ]
@@ -1496,7 +1524,7 @@ class Cinema3DPipeline:
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": final_crf,
-            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 19
+            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 20
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -1573,7 +1601,8 @@ class Cinema3DPipeline:
                 print("\n[2/4] Starting direct MV-HEVC -> Full-SBS GPU conversion (skipping AI depth)...")
                 if not self.render_mvhevc_to_sbs(
                     abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-                    apply_denoise, final_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq, shader_path_escaped=mv_shader_esc
+                    apply_denoise, final_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq,
+                    shader_path_escaped=mv_shader_esc, orig_fps=orig_fps
                 ):
                     return False
             else:
@@ -1688,8 +1717,8 @@ class Cinema3DPipeline:
 
         print("\n[3/4] Preparing 3D subtitles & muxing final MKV...")
         w, h = self.get_video_dimensions(self.temp_silent_3d)
-        d_width, d_height = w, h * 2
-        sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height)
+        d_width, d_height = (w, h) if use_4kmax else (w, h * 2)
+        sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height, native_aspect=use_4kmax)
 
         def _build_mux_cmd(drop_input_subs=False):
             cmd = [self.mkvmerge_bin, "-o", abs_output_file, "--title", clean_movie_title, "--video-tracks", "0", "--stereo-mode", "0:0"]
@@ -1713,7 +1742,10 @@ class Cinema3DPipeline:
         except Exception:
             return False
 
-        print(f"\n[4/4] Setting Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
+        if use_4kmax:
+            print(f"\n[4/4] Setting native 4kmax Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
+        else:
+            print(f"\n[4/4] Setting Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
         mkv_set_cmd = [
             self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1",
             "--set", "display-unit=0", "--set", f"display-width={d_width}", "--set", f"display-height={d_height}"
@@ -1917,4 +1949,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()   
