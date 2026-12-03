@@ -676,8 +676,8 @@ class Cinema3DPipeline:
         else:
             print("[PRE-FLIGHT] One or more required prerequisites are missing. Fix the [FAIL] items above.\n")
         return ok
-        
-     # =========================================================
+
+    # =========================================================
     # SETUP & HARDWARE HELPERS
     # =========================================================
     def detect_nvidia_vulkan_index(self):
@@ -1520,7 +1520,7 @@ class Cinema3DPipeline:
 
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
-            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 19
+            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 20
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": final_crf,
@@ -1660,9 +1660,10 @@ class Cinema3DPipeline:
                         prep_cmd = [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"] + hw_args + [
                             "-i", abs_input_video, "-map", "0:V:0", "-vf", ",".join(vf_filters), "-map_metadata", "-1",
                             "-bsf:v", "filter_units=remove_types=39|40",
-                            "-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                            "-c:v", "hevc_nvenc", "-profile:v", "main10", "-tier", "high", "-level", "5.1",
+                            "-rc", "vbr", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
                             "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
-                            "-cq", prep_crf, "-b:v", "0",
+                            "-cq", prep_crf, "-b:v", "0", "-maxrate", "60000k",
                             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
                             "-fps_mode", "passthrough", "-an", "-sn", self.preprocessed_video
                         ]
@@ -1727,19 +1728,30 @@ class Cinema3DPipeline:
             cmd.append(self.temp_silent_3d)
             if strip_orig_subs or drop_input_subs:
                 cmd.append("--no-subtitles")
-            cmd.extend(["--no-video", "--no-buttons", abs_input_video])
+            cmd.extend(["--no-video", "--no-buttons", "--no-attachments", abs_input_video])
             if sub_mkv_args:
                 cmd.extend(sub_mkv_args)
             return cmd
 
         try:
-            res = subprocess.run(_build_mux_cmd(False), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            res = subprocess.run(
+                _build_mux_cmd(False), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+            )
             if res.returncode >= 2 and not strip_orig_subs:
-                res = subprocess.run(_build_mux_cmd(True), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                print("    [WARN] mkvmerge failed with source subtitles -> retrying without original subtitles...")
+                res = subprocess.run(
+                    _build_mux_cmd(True), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
             if res.returncode >= 2:
                 print("\n[ERROR] mkvmerge failed to mux audio/subtitles.")
+                err_lines = [l for l in ((res.stderr or "") + "\n" + (res.stdout or "")).splitlines() if l.strip()]
+                for line in err_lines[-5:]:
+                    print(f"        {line}")
                 return False
-        except Exception:
+        except Exception as e:
+            print(f"\n[ERROR] mkvmerge execution failed: {e}")
             return False
 
         if use_4kmax:
@@ -1949,4 +1961,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()   
+    main()
