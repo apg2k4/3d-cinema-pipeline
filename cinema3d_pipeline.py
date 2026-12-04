@@ -169,8 +169,8 @@ def run_interactive_setup(config_path):
         mkvpropedit_bin = ask_path("MKVToolNix mkvpropedit.exe", ex_tools.get("mkvpropedit_bin", ""), must_exist_file=True)
 
     se_default = ex_tools.get("subtitle_edit_dir") or os.path.join(py_parent, "SubtitleEdit")
-    se_dir = ask_path("Subtitle Edit folder (auto-downloaded if missing)", se_default)
-    auto_dl_se = input("Auto-download Subtitle Edit Portable if not present? [Y/n]: ").strip().lower() not in ("n", "no")
+    se_dir = ask_path("Subtitle Edit folder (SE 4 or SE 5 with seconv; auto-downloaded if missing)", se_default)
+    auto_dl_se = input("Auto-download Subtitle Edit 4 Portable if not present? [Y/n]: ").strip().lower() not in ("n", "no")
 
     # --- STEP 3: GPU & ENCODING DEFAULTS ---
     print("\n--- Step 3/4: GPU & Quality Settings ---")
@@ -500,7 +500,11 @@ class Cinema3DPipeline:
         self.mkvpropedit_bin = t["mkvpropedit_bin"]
         self.se_dir = t["subtitle_edit_dir"]
         self.se_exe = os.path.join(self.se_dir, "SubtitleEdit.exe")
+        self.seconv_exe = os.path.join(self.se_dir, "seconv.exe" if os.name == "nt" else "seconv")
         self.auto_dl_se = bool(t.get("auto_download_subtitle_edit", True))
+        self.se_mode = None
+        self.se_bin = ""
+        self.se_nocr_db = ""
 
         self.vda_checkpoint_dir = os.path.join(self.nunif_dir, "iw3", "pretrained_models", "hub", "checkpoints")
         self.vda_checkpoint_path = os.path.join(self.vda_checkpoint_dir, "video_depth_anything_vitl.pth")
@@ -532,6 +536,128 @@ class Cinema3DPipeline:
         self.vulkan_gpu_idx = None
         self.failed_files = set()
         self.active_transfer_thread = None
+
+    # =========================================================
+    # SUBTITLE EDIT 4 / 5 (seconv) DETECTION
+    # =========================================================
+    @staticmethod
+    def _get_exe_major_version(exe_path):
+        if os.name != "nt" or not os.path.isfile(exe_path):
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            ver = ctypes.WinDLL("version", use_last_error=True)
+            ver.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            ver.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+            ver.GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+            ver.GetFileVersionInfoW.restype = wintypes.BOOL
+            ver.VerQueryValueW.argtypes = [
+                ctypes.c_void_p, wintypes.LPCWSTR,
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+            ]
+            ver.VerQueryValueW.restype = wintypes.BOOL
+
+            dummy = wintypes.DWORD(0)
+            size = ver.GetFileVersionInfoSizeW(exe_path, ctypes.byref(dummy))
+            if not size:
+                return None
+            buf = ctypes.create_string_buffer(size)
+            if not ver.GetFileVersionInfoW(exe_path, 0, size, buf):
+                return None
+            val_ptr = ctypes.c_void_p()
+            val_len = wintypes.UINT(0)
+            if not ver.VerQueryValueW(buf, "\\", ctypes.byref(val_ptr), ctypes.byref(val_len)):
+                return None
+            if val_len.value < 16 or not val_ptr.value:
+                return None
+            ms = ctypes.c_uint32.from_address(val_ptr.value + 8).value
+            return (ms >> 16) & 0xFFFF
+        except Exception:
+            return None
+
+    def _find_nocr_db(self, seconv_path=""):
+        search_dirs = []
+        if self.se_dir:
+            search_dirs.append(os.path.join(self.se_dir, "Ocr"))
+        if seconv_path:
+            search_dirs.append(os.path.join(os.path.dirname(seconv_path), "Ocr"))
+        for env_key in ("APPDATA", "LOCALAPPDATA"):
+            base = os.environ.get(env_key, "")
+            if base:
+                search_dirs.append(os.path.join(base, "Subtitle Edit", "Ocr"))
+                search_dirs.append(os.path.join(base, "SubtitleEdit", "Ocr"))
+
+        seen = set()
+        for ocr_dir in search_dirs:
+            norm_d = os.path.normcase(os.path.abspath(ocr_dir))
+            if norm_d in seen or not os.path.isdir(ocr_dir):
+                continue
+            seen.add(norm_d)
+            latin = os.path.join(ocr_dir, "Latin.nocr")
+            if os.path.isfile(latin):
+                return latin
+            nocr_files = sorted(glob.glob(os.path.join(ocr_dir, "*.nocr")))
+            if nocr_files:
+                return nocr_files[0]
+        return ""
+
+    def detect_subtitle_tool(self):
+        seconv_candidates = [
+            self.seconv_exe,
+            os.path.join(self.se_dir, "seconv.exe"),
+            os.path.join(self.se_dir, "seconv"),
+            shutil.which("seconv.exe") or "",
+            shutil.which("seconv") or "",
+        ]
+        seconv_found = next((c for c in seconv_candidates if c and os.path.isfile(c)), "")
+
+        if seconv_found:
+            seconv_found = os.path.abspath(seconv_found)
+            ver_str = ""
+            try:
+                res = subprocess.run(
+                    [seconv_found, "--version"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=8
+                )
+                out_lines = [l.strip() for l in ((res.stdout or "") + "\n" + (res.stderr or "")).splitlines() if l.strip()]
+                if out_lines:
+                    ver_str = out_lines[0]
+            except Exception:
+                pass
+            self.se_mode = "seconv"
+            self.se_bin = seconv_found
+            self.se_nocr_db = self._find_nocr_db(seconv_found)
+            return self.se_mode, self.se_bin, ver_str
+
+        if os.path.isfile(self.se_exe):
+            major_ver = self._get_exe_major_version(self.se_exe)
+            se5_markers = ("Avalonia.Base.dll", "libSkiaSharp.dll", "SubtitleEdit.dll", "Settings.json")
+            has_se5_marker = any(os.path.isfile(os.path.join(self.se_dir, m)) for m in se5_markers)
+            if (major_ver is not None and major_ver >= 5) or has_se5_marker:
+                self.se_mode = "se5_no_seconv"
+                self.se_bin = os.path.abspath(self.se_exe)
+                self.se_nocr_db = ""
+                ver_label = f"v{major_ver}" if major_ver else "v5+"
+                return self.se_mode, self.se_bin, ver_label
+            self.se_mode = "se4"
+            self.se_bin = os.path.abspath(self.se_exe)
+            self.se_nocr_db = self._find_nocr_db()
+            ver_label = f"v{major_ver}" if major_ver else "v4"
+            return self.se_mode, self.se_bin, ver_label
+
+        if self.auto_dl_se:
+            self.se_mode = "auto_download"
+            self.se_bin = ""
+            self.se_nocr_db = ""
+            return self.se_mode, "", ""
+
+        self.se_mode = "missing"
+        self.se_bin = ""
+        self.se_nocr_db = ""
+        return self.se_mode, "", ""
 
     # =========================================================
     # PRE-FLIGHT PREREQUISITE CHECK
@@ -664,10 +790,26 @@ class Cinema3DPipeline:
                 _report("fail", "PyTorch / iw3 probe", str(e))
                 ok = False
 
-        if os.path.isfile(self.se_exe):
-            _report("ok", "Subtitle Edit (nOCR)", self.se_exe)
-        elif self.auto_dl_se:
-            _report("warn", "Subtitle Edit (nOCR)", "Not installed yet (will auto-download on startup)")
+        se_mode, se_bin, se_ver = self.detect_subtitle_tool()
+        if se_mode == "seconv":
+            ver_suffix = f" ({se_ver})" if se_ver else ""
+            _report("ok", "Subtitle Edit 5 CLI (seconv)", f"{se_bin}{ver_suffix}")
+            if self.se_nocr_db:
+                _report("ok", "Subtitle Edit nOCR DB", self.se_nocr_db)
+            else:
+                _report("warn", "Subtitle Edit nOCR DB", "No .nocr DB found in Ocr/ or AppData; PGS/VobSub nOCR requires Latin.nocr")
+        elif se_mode == "se4":
+            ver_suffix = f" ({se_ver})" if se_ver else ""
+            _report("ok", "Subtitle Edit 4 (nOCR)", f"{se_bin}{ver_suffix}")
+        elif se_mode == "se5_no_seconv":
+            _report(
+                "warn",
+                f"Subtitle Edit 5 detected ({se_ver}) without seconv.exe",
+                f"{se_bin} | SE 5 GUI cannot run '/convert' headless (would hang). "
+                "Add seconv.exe to subtitle_edit_dir (or PATH), or point subtitle_edit_dir to an empty folder for SE 4.0.7 auto-download."
+            )
+        elif se_mode == "auto_download":
+            _report("warn", "Subtitle Edit (nOCR)", "Not installed yet (will auto-download SE 4.0.7 Portable on startup)")
         else:
             _report("warn", "Subtitle Edit (nOCR)", "Not found; PGS/VobSub OCR will be skipped")
 
@@ -715,29 +857,37 @@ class Cinema3DPipeline:
             return False
 
     def ensure_subtitle_tools(self):
-        if not self.auto_dl_se or os.path.exists(self.se_exe):
+        se_mode, _, _ = self.detect_subtitle_tool()
+        if se_mode != "auto_download":
             return
         os.makedirs(self.se_dir, exist_ok=True)
         zip_path = os.path.join(self.se_dir, "SE.zip")
-        print("[SETUP] Downloading Subtitle Edit Portable (nOCR)...")
+        print("[SETUP] Downloading Subtitle Edit 4.0.7 Portable (nOCR)...")
         try:
             urllib.request.urlretrieve(SE_URL, zip_path)
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(self.se_dir)
             os.remove(zip_path)
-            print(" -> Subtitle Edit installed.")
+            self.detect_subtitle_tool()
+            print(" -> Subtitle Edit 4.0.7 installed.")
         except Exception as e:
             print(f" -> [WARN] Failed to download Subtitle Edit: {e}")
 
     @staticmethod
     def run_se_safe(cmd, timeout_sec=180):
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        except Exception:
-            return False
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+            )
+        except Exception as e:
+            return False, False, str(e)
         try:
-            proc.communicate(timeout=timeout_sec)
-            return proc.returncode == 0
+            out, err = proc.communicate(timeout=timeout_sec)
+            if proc.returncode == 0:
+                return True, False, ""
+            lines = [l.strip() for l in ((err or "") + "\n" + (out or "")).splitlines() if l.strip()]
+            return False, False, lines[-1] if lines else f"exit code {proc.returncode}"
         except subprocess.TimeoutExpired:
             if os.name == "nt":
                 subprocess.run(
@@ -746,7 +896,11 @@ class Cinema3DPipeline:
                 )
             else:
                 proc.kill()
-            return False
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return False, True, f"timed out after {timeout_sec}s"
 
     def ensure_vda_model(self):
         os.makedirs(self.vda_checkpoint_dir, exist_ok=True)
@@ -1136,6 +1290,9 @@ class Cinema3DPipeline:
     def prepare_3d_subtitles(self, abs_input_video, v_width, v_height, native_aspect=False):
         print(" -> [SUBTITLES] Checking for configured forced subtitle tracks...")
         self.clean_temp_subtitles()
+        if not self.se_mode:
+            self.detect_subtitle_tool()
+
         is_mkv_input = abs_input_video.lower().endswith(".mkv")
         matched_tracks = {}
 
@@ -1193,8 +1350,43 @@ class Cinema3DPipeline:
             print("    No matching forced subtitles found. Keeping original subtitle tracks.")
             return [], False
 
+        sorted_indices = sorted(matched_tracks.keys())
+
+        # Single-pass mkvextract for all matched MKV forced tracks
+        mkv_specs = []
+        mkv_ext_map = {}
+        for idx in sorted_indices:
+            track = matched_tracks[idx]
+            if track["via"] != "mkv":
+                continue
+            codec = track["codec"]
+            ext = (
+                "srt" if ("subrip" in codec or "srt" in codec)
+                else ("ass" if ("ass" in codec or "ssa" in codec or "substation" in codec)
+                      else ("sub" if "vobsub" in codec else "sup"))
+            )
+            raw_base = os.path.join(self.work_dir, f"temp_sub_{idx}_raw")
+            ext_file = f"{raw_base}.{ext}"
+            mkv_ext_map[idx] = (ext, raw_base, ext_file)
+            mkv_specs.append(f"{track['id']}:{ext_file}")
+
+        if mkv_specs:
+            print(f"    -> Extracting {len(mkv_specs)} forced subtitle track(s) in a single pass via mkvextract...")
+            try:
+                ext_res = subprocess.run(
+                    [self.mkvextract_bin, "tracks", abs_input_video] + mkv_specs,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                )
+                if ext_res.returncode != 0:
+                    err_lines = [l.strip() for l in ((ext_res.stderr or "") + "\n" + (ext_res.stdout or "")).splitlines() if l.strip()]
+                    tail = err_lines[-1] if err_lines else f"exit code {ext_res.returncode}"
+                    print(f"    -> [WARN] Single-pass mkvextract returned an error: {tail}")
+            except Exception as e:
+                print(f"    -> [WARN] Single-pass mkvextract failed: {e}")
+
         sub_mkv_args, default_assigned = [], False
-        for idx in sorted(matched_tracks.keys()):
+        for idx in sorted_indices:
             track = matched_tracks[idx]
             prof = track["profile"]
             lang_code, track_title = prof["mkv_lang"], prof["title"]
@@ -1211,25 +1403,57 @@ class Cinema3DPipeline:
                 except Exception:
                     continue
             else:
-                codec = track["codec"]
-                ext = (
-                    "srt" if ("subrip" in codec or "srt" in codec)
-                    else ("ass" if ("ass" in codec or "ssa" in codec or "substation" in codec)
-                          else ("sub" if "vobsub" in codec else "sup"))
-                )
-                ext_file = f"{raw_base}.{ext}"
-                try:
-                    subprocess.run(
-                        [self.mkvextract_bin, "tracks", abs_input_video, f"{track['id']}:{ext_file}"],
-                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
-                    )
-                except Exception:
-                    continue
-                if ext == "ass" and os.path.exists(self.se_exe):
-                    self.run_se_safe([self.se_exe, "/convert", ext_file, "srt", "/RemoveFormatting"], timeout_sec=60)
-                elif ext != "srt" and os.path.exists(self.se_exe):
-                    print(f"    -> Running Subtitle Edit nOCR ({lang_code.upper()})...")
-                    self.run_se_safe([self.se_exe, "/convert", ext_file, "srt", "/ocrengine:nocr"], timeout_sec=180)
+                ext, _, ext_file = mkv_ext_map[idx]
+                if ext != "srt":
+                    # VobSub: prefer .idx companion file written by mkvextract
+                    idx_file = f"{raw_base}.idx"
+                    src_file = idx_file if (ext == "sub" and os.path.isfile(idx_file)) else ext_file
+                    if not os.path.isfile(src_file):
+                        continue
+
+                    if self.se_mode == "seconv":
+                        if ext == "ass":
+                            se_cmd = [
+                                self.se_bin, src_file, "subrip",
+                                "--remove-formatting", "--overwrite", "--output-folder", self.work_dir
+                            ]
+                            timeout_sec = 60
+                        else:
+                            print(f"    -> Running seconv nOCR ({lang_code.upper()})...")
+                            se_cmd = [
+                                self.se_bin, src_file, "subrip",
+                                "--ocr-engine:nocr", "--overwrite", "--output-folder", self.work_dir
+                            ]
+                            if self.se_nocr_db:
+                                se_cmd.append(f"--ocr-db:{self.se_nocr_db}")
+                            timeout_sec = 180
+                        ok_se, timed_out, err_msg = self.run_se_safe(se_cmd, timeout_sec=timeout_sec)
+                        if not ok_se:
+                            kind = "TIMEOUT" if timed_out else "ERROR"
+                            print(f"    -> [WARN] seconv {kind} ({lang_code.upper()}): {err_msg}")
+                    elif self.se_mode == "se4":
+                        if ext == "ass":
+                            se_cmd = [self.se_bin, "/convert", src_file, "srt", "/RemoveFormatting", "/overwrite"]
+                            timeout_sec = 60
+                        else:
+                            print(f"    -> Running Subtitle Edit 4 nOCR ({lang_code.upper()})...")
+                            se_cmd = [self.se_bin, "/convert", src_file, "srt", "/ocrengine:nocr", "/overwrite"]
+                            timeout_sec = 180
+                        ok_se, timed_out, err_msg = self.run_se_safe(se_cmd, timeout_sec=timeout_sec)
+                        if not ok_se:
+                            kind = "TIMEOUT" if timed_out else "ERROR"
+                            print(f"    -> [WARN] Subtitle Edit 4 {kind} ({lang_code.upper()}): {err_msg}")
+                    elif self.se_mode == "se5_no_seconv":
+                        print(f"    -> [WARN] Skipping OCR ({lang_code.upper()}): Subtitle Edit 5 detected without seconv.exe.")
+                        continue
+                    else:
+                        print(f"    -> [WARN] Skipping OCR ({lang_code.upper()}): Subtitle Edit / seconv not available.")
+                        continue
+
+            if not os.path.exists(srt_file):
+                alt_srts = sorted(glob.glob(f"{raw_base}*.srt"))
+                if alt_srts:
+                    srt_file = alt_srts[0]
 
             if os.path.exists(srt_file):
                 if self.convert_srt_to_3d_ass(srt_file, ass_3d_file, v_width, v_height, native_aspect=native_aspect) and os.path.exists(ass_3d_file):
