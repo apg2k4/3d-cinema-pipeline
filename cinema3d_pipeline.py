@@ -1445,25 +1445,27 @@ class Cinema3DPipeline:
             hw_args = []
 
         lookahead = "16" if use_4kmax else "32"
+        fps_val = 24.0
+        if orig_fps:
+            try:
+                if "/" in str(orig_fps):
+                    n, d = map(float, str(orig_fps).split("/"))
+                    if d > 0:
+                        fps_val = n / d
+                else:
+                    fps_val = float(orig_fps)
+            except Exception:
+                fps_val = 24.0
+        gop_2s = str(max(24, int(round(fps_val * 2.0))))
+
         if use_4kmax:
-            fps_val = 24.0
-            if orig_fps:
-                try:
-                    if "/" in str(orig_fps):
-                        n, d = map(float, str(orig_fps).split("/"))
-                        if d > 0:
-                            fps_val = n / d
-                    else:
-                        fps_val = float(orig_fps)
-                except Exception:
-                    fps_val = 24.0
-            gop_2s = str(max(24, int(round(fps_val * 2.0))))
             print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
             nvenc_tier_args = ["-tier", "high"]
             nvenc_rate_args = ["-rc", "vbr", "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s]
         else:
+            print(f" -> [MV-HEVC] Applying decoder-safe NVENC limits (tier=high, level=5.1, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
             nvenc_tier_args = ["-tier", "high", "-level", "5.1"]
-            nvenc_rate_args = ["-rc", "vbr", "-maxrate", "60000k"]
+            nvenc_rate_args = ["-rc", "vbr", "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s]
 
         mv_cmd = (
             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
