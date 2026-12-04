@@ -1054,8 +1054,7 @@ class Cinema3DPipeline:
                         cw = w - int(sd.get("crop_left", 0) or 0) - int(sd.get("crop_right", 0) or 0)
                         ch = h - int(sd.get("crop_top", 0) or 0) - int(sd.get("crop_bottom", 0) or 0)
                         if 0 < cw <= w and 0 < ch <= h and (cw < w or ch < h):
-                            print(f"    Container Clean-Aperture (clap) detected: {w}x{h} -> active {cw}x{ch}")
-                            w, h = cw, ch
+                            print(f"    Container Clean-Aperture (clap) ignored ({cw}x{ch}) -> using full coded {w}x{h} for Smart-Crop")
                         break
                 if w > 0 and h > 0:
                     return w, h
@@ -1505,7 +1504,7 @@ class Cinema3DPipeline:
             crop_cmd = (
                 [self.ffmpeg_bin, "-hide_banner", "-ss", f"{seek_time:.2f}"]
                 + probe_hw
-                + ["-i", abs_input_video, "-map", "0:V:0", "-frames:v", "6", "-sn", "-an", "-vf", probe_vf, "-f", "null", "-"]
+                + ["-apply_cropping", "codec", "-i", abs_input_video, "-map", "0:V:0", "-frames:v", "6", "-sn", "-an", "-vf", probe_vf, "-f", "null", "-"]
             )
             try:
                 res = subprocess.run(crop_cmd, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
@@ -1695,7 +1694,8 @@ class Cinema3DPipeline:
             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
             + hw_args
             + [
-                "-threads", "0", "-i", abs_input_video, "-filter_complex", fc_graph, "-map", "[vout]",
+                "-threads", "0", "-apply_cropping", "codec", "-i", abs_input_video,
+                "-filter_complex", fc_graph, "-map", "[vout]",
                 "-map_metadata", "-1", "-bsf:v", "filter_units=remove_types=39|40",
                 "-c:v", "hevc_nvenc", "-profile:v", "main10",
             ]
@@ -1747,11 +1747,11 @@ class Cinema3DPipeline:
 
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
-            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 20
+            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 21
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": final_crf,
-            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 20
+            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 21
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -1885,7 +1885,7 @@ class Cinema3DPipeline:
                             + (["-hwaccel", "cuda"] if not needs_recode else [])
                         )
                         prep_cmd = [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"] + hw_args + [
-                            "-i", abs_input_video, "-map", "0:V:0", "-vf", ",".join(vf_filters), "-map_metadata", "-1",
+                            "-apply_cropping", "codec", "-i", abs_input_video, "-map", "0:V:0", "-vf", ",".join(vf_filters), "-map_metadata", "-1",
                             "-bsf:v", "filter_units=remove_types=39|40",
                             "-c:v", "hevc_nvenc", "-profile:v", "main10", "-tier", "high", "-level", "5.1",
                             "-rc", "vbr", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
