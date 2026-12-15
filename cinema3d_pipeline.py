@@ -182,6 +182,7 @@ def run_interactive_setup(config_path):
         rec_batch = ex_enc.get("batch_size", "4")
 
     final_crf = ask_text("Output quality CRF (lower = higher quality/bitrate, 12-16 recommended)", str(ex_enc.get("final_crf", "14")))
+    final_crf_4kmax = ask_text("Output quality CRF for 4kmax (7680x2160 VR/8K, 16-18 recommended)", str(ex_enc.get("final_crf_4kmax", "17")))
     batch_size = ask_text("iw3 batch size (use 2 for 8-10 GB VRAM, 4 for 12+ GB VRAM)", str(ex_enc.get("batch_size", rec_batch)))
     divergence = ask_text("Default 3D stereo divergence", str(ex_enc.get("divergence", "1.5")))
     output_suffix = ask_text("Output filename suffix", str(ex_enc.get("output_suffix", "3FX")))
@@ -233,6 +234,7 @@ def run_interactive_setup(config_path):
             "output_suffix": output_suffix,
             "prep_crf": str(ex_enc.get("prep_crf", "12")),
             "final_crf": final_crf,
+            "final_crf_4kmax": final_crf_4kmax,
             "divergence": divergence,
             "animation_divergence": str(ex_enc.get("animation_divergence", "1.6")),
             "depth_model": str(ex_enc.get("depth_model", "Any_V3_Mono_01")),
@@ -295,8 +297,8 @@ import iw3.utils as iw3_utils
 
 def _detect_batch_bar_ratios(x, thr=0.024, pooled=True):
     xb = x.unsqueeze(0) if x.ndim == 3 else x
-    if xb.dtype == torch.uint8:
-        xb = xb.float() / 255.0
+    if not xb.is_floating_point():
+        xb = xb.float() / (65535.0 if xb.dtype == torch.uint16 else 255.0)
     B, C, H, W = xb.shape
     if H < 64 or W < 64:
         return [(0.0, 0.0, 0.0, 0.0)] * B
@@ -512,6 +514,7 @@ class Cinema3DPipeline:
         self.output_suffix = e.get("output_suffix", "3FX")
         self.prep_crf = str(e.get("prep_crf", "12"))
         self.final_crf = str(e.get("final_crf", "14"))
+        self.final_crf_4kmax = str(e.get("final_crf_4kmax", max(17, int(self.final_crf))))
         self.divergence = str(e.get("divergence", "1.5"))
         self.anim_divergence = str(e.get("animation_divergence", "1.6"))
         self.depth_model = str(e.get("depth_model", "Any_V3_Mono_01"))
@@ -579,15 +582,17 @@ class Cinema3DPipeline:
 
     def _find_nocr_db(self, seconv_path=""):
         search_dirs = []
-        if self.se_dir:
-            search_dirs.append(os.path.join(self.se_dir, "Ocr"))
-        if seconv_path:
-            search_dirs.append(os.path.join(os.path.dirname(seconv_path), "Ocr"))
+        for sub_name in ("Ocr", "nOCR"):
+            if self.se_dir:
+                search_dirs.append(os.path.join(self.se_dir, sub_name))
+            if seconv_path:
+                search_dirs.append(os.path.join(os.path.dirname(seconv_path), sub_name))
         for env_key in ("APPDATA", "LOCALAPPDATA"):
             base = os.environ.get(env_key, "")
             if base:
-                search_dirs.append(os.path.join(base, "Subtitle Edit", "Ocr"))
-                search_dirs.append(os.path.join(base, "SubtitleEdit", "Ocr"))
+                for app_dir in ("Subtitle Edit", "SubtitleEdit"):
+                    for sub_name in ("Ocr", "nOCR"):
+                        search_dirs.append(os.path.join(base, app_dir, sub_name))
 
         seen = set()
         for ocr_dir in search_dirs:
@@ -797,7 +802,7 @@ class Cinema3DPipeline:
             if self.se_nocr_db:
                 _report("ok", "Subtitle Edit nOCR DB", self.se_nocr_db)
             else:
-                _report("warn", "Subtitle Edit nOCR DB", "No .nocr DB found in Ocr/ or AppData; PGS/VobSub nOCR requires Latin.nocr")
+                _report("warn", "Subtitle Edit nOCR DB", "No .nocr DB found in Ocr/ or nOCR/; PGS/VobSub nOCR requires Latin.nocr")
         elif se_mode == "se4":
             ver_suffix = f" ({se_ver})" if se_ver else ""
             _report("ok", "Subtitle Edit 4 (nOCR)", f"{se_bin}{ver_suffix}")
@@ -1351,7 +1356,6 @@ class Cinema3DPipeline:
 
         sorted_indices = sorted(matched_tracks.keys())
 
-        # Single-pass mkvextract for all matched MKV forced tracks
         mkv_specs = []
         mkv_ext_map = {}
         for idx in sorted_indices:
@@ -1404,7 +1408,6 @@ class Cinema3DPipeline:
             else:
                 ext, _, ext_file = mkv_ext_map[idx]
                 if ext != "srt":
-                    # VobSub: prefer .idx companion file written by mkvextract
                     idx_file = f"{raw_base}.idx"
                     src_file = idx_file if (ext == "sub" and os.path.isfile(idx_file)) else ext_file
                     if not os.path.isfile(src_file):
@@ -1470,6 +1473,7 @@ class Cinema3DPipeline:
             print("    3D SBS ASS softsubs generated.")
             return sub_mkv_args, True
         return [], False
+
 
     # =========================================================
     # SMART-CROP 3.0 + VAR / 1.43:1 IMAX-GT DETECTOR
@@ -1682,11 +1686,11 @@ class Cinema3DPipeline:
         gop_2s = str(max(24, int(round(fps_val * 2.0))))
 
         if use_4kmax:
-            print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
+            print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, cq={final_crf}, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
             nvenc_tier_args = ["-tier", "high"]
             nvenc_rate_args = ["-rc", "vbr", "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s]
         else:
-            print(f" -> [MV-HEVC] Applying decoder-safe NVENC limits (tier=high, level=5.1, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
+            print(f" -> [MV-HEVC] Applying decoder-safe NVENC limits (tier=high, level=5.1, cq={final_crf}, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
             nvenc_tier_args = ["-tier", "high", "-level", "5.1"]
             nvenc_rate_args = ["-rc", "vbr", "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s]
 
@@ -1742,16 +1746,17 @@ class Cinema3DPipeline:
         if not is_mvhevc_mode and depth_model == "VDA_L" and not self.ensure_vda_model():
             return False
 
+        eff_crf = self.final_crf_4kmax if use_4kmax else final_crf
         resume_preprocessing, resume_3d_rendering = False, False
         clean_movie_title = self.strip_tags_from_title(os.path.basename(abs_input_video))
 
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
-            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 21
+            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 22
         }
         current_render_sig = {
-            "div": divergence, "model": depth_model, "res": resolution, "crf": final_crf,
-            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 21
+            "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
+            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 22
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -1828,7 +1833,7 @@ class Cinema3DPipeline:
                 print("\n[2/4] Starting direct MV-HEVC -> Full-SBS GPU conversion (skipping AI depth)...")
                 if not self.render_mvhevc_to_sbs(
                     abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-                    apply_denoise, final_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq,
+                    apply_denoise, eff_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq,
                     shader_path_escaped=mv_shader_esc, orig_fps=orig_fps
                 ):
                     return False
@@ -1884,16 +1889,27 @@ class Cinema3DPipeline:
                             (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if is_hdr else [])
                             + (["-hwaccel", "cuda"] if not needs_recode else [])
                         )
-                        prep_cmd = [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"] + hw_args + [
-                            "-apply_cropping", "codec", "-i", abs_input_video, "-map", "0:V:0", "-vf", ",".join(vf_filters), "-map_metadata", "-1",
-                            "-bsf:v", "filter_units=remove_types=39|40",
-                            "-c:v", "hevc_nvenc", "-profile:v", "main10", "-tier", "high", "-level", "5.1",
-                            "-rc", "vbr", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
-                            "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
-                            "-cq", prep_crf, "-b:v", "0", "-maxrate", "60000k",
-                            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
-                            "-fps_mode", "passthrough", "-an", "-sn", self.preprocessed_video
-                        ]
+                        prep_maxrate = "80000k" if use_4kmax else "60000k"
+                        prep_bufsize = "160000k" if use_4kmax else "120000k"
+                        prep_level_args = ["-tier", "high"] if use_4kmax else ["-tier", "high", "-level", "5.1"]
+                        prep_cmd = (
+                            [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
+                            + hw_args
+                            + [
+                                "-apply_cropping", "codec", "-i", abs_input_video, "-map", "0:V:0",
+                                "-vf", ",".join(vf_filters), "-map_metadata", "-1",
+                                "-bsf:v", "filter_units=remove_types=39|40",
+                                "-c:v", "hevc_nvenc", "-profile:v", "main10",
+                            ]
+                            + prep_level_args
+                            + [
+                                "-rc", "vbr", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                                "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+                                "-cq", prep_crf, "-b:v", "0", "-maxrate", prep_maxrate, "-bufsize", prep_bufsize,
+                                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+                                "-fps_mode", "passthrough", "-an", "-sn", self.preprocessed_video
+                            ]
+                        )
                         try:
                             subprocess.run(prep_cmd, check=True, stdin=subprocess.DEVNULL)
                         except subprocess.CalledProcessError:
@@ -1923,7 +1939,7 @@ class Cinema3DPipeline:
                 eff_batch = ("1" if depth_model == "VDA_L" else str(min(int(batch_size), 2))) if use_4kmax else batch_size
                 eff_workers = str(min(int(self.max_workers), 2)) if use_4kmax else self.max_workers
 
-                print(f"\n[2/4] Starting iw3 3D rendering (CRF {final_crf}, Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch})...")
+                print(f"\n[2/4] Starting iw3 3D rendering (CRF {eff_crf}, Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch})...")
                 iw3_entry = [self.python_bin, self.temp_var_runner] if (is_var_imax and self.ensure_var_runner_script()) else [self.python_bin, "-m", "iw3"]
                 iw3_command = iw3_entry + [
                     "-i", source_for_rendering, "-o", self.temp_silent_3d,
@@ -1932,7 +1948,7 @@ class Cinema3DPipeline:
                     "--max-fps", "128", "--colorspace", "bt709", "--depth-aa", "--edge-dilation", "2", "1",
                     "--ema-normalize", "--ema-decay", "0.85", "--ema-buffer", "45",
                     "--scene-detect", "--video-codec", "hevc_nvenc", "--pix-fmt", "yuv420p10le",
-                    "--preset", "p7", "--crf", final_crf, "--yes"
+                    "--preset", "p7", "--crf", eff_crf, "--yes"
                 ]
                 if use_pillarbox_pad:
                     iw3_command.extend(["--pad-mode", "16:9"])
@@ -1954,8 +1970,10 @@ class Cinema3DPipeline:
                 cmd.extend(["--default-duration", f"0:{orig_fps}p", "--fix-bitstream-timing-information", "0:1"])
             cmd.append(self.temp_silent_3d)
             if strip_orig_subs or drop_input_subs:
-                cmd.append("--no-subtitles")
-            cmd.extend(["--no-video", "--no-buttons", "--no-attachments", abs_input_video])
+                cmd.extend(["--no-subtitles", "--no-attachments"])
+            elif not abs_input_video.lower().endswith(".mkv"):
+                cmd.append("--no-attachments")
+            cmd.extend(["--no-video", "--no-buttons", abs_input_video])
             if sub_mkv_args:
                 cmd.extend(sub_mkv_args)
             return cmd

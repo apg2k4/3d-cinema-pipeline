@@ -20,6 +20,7 @@
     "output_suffix": "3FX",
     "prep_crf": "12",
     "final_crf": "14",
+    "final_crf_4kmax": "17",
     "divergence": "1.5",
     "animation_divergence": "1.6",
     "depth_model": "Any_V3_Mono_01",
@@ -27,7 +28,8 @@
     "batch_size": "4",
     "max_workers": "4",
     "vda_resolution": "448",
-    "vda_batch_size": "2"
+    "vda_batch_size": "2",
+    "default_4kmax": false
   },
   "subtitles": [
     {
