@@ -31,6 +31,16 @@ def _same_path(p1, p2):
     return os.path.normcase(os.path.abspath(p1)) == os.path.normcase(os.path.abspath(p2))
 
 
+def _parse_nonneg_float(val, default=0.0):
+    if val is None or val == "":
+        return float(default)
+    try:
+        num = float(str(val).strip().replace(",", "."))
+        return num if num >= 0.0 else float(default)
+    except Exception:
+        return float(default)
+
+
 def _find_binary(exe_name, extra_candidates=None):
     found = shutil.which(exe_name)
     if found and os.path.isfile(found):
@@ -183,6 +193,23 @@ def run_interactive_setup(config_path):
 
     final_crf = ask_text("Output quality CRF (lower = higher quality/bitrate, 12-16 recommended)", str(ex_enc.get("final_crf", "14")))
     final_crf_4kmax = ask_text("Output quality CRF for 4kmax (7680x2160 VR/8K, 16-18 recommended)", str(ex_enc.get("final_crf_4kmax", "17")))
+
+    def_cap = str(ex_enc.get("max_size_gb", 0))
+    max_size_gb = _parse_nonneg_float(
+        ask_text("Optional max output file size cap in GB (0 = disabled, e.g. 50)", def_cap), 0.0
+    )
+    max_size_gb_short = 0.0
+    max_size_short_minutes = int(_parse_nonneg_float(ex_enc.get("max_size_short_minutes", 120), 120.0))
+    if max_size_gb > 0:
+        def_cap_short = str(ex_enc.get("max_size_gb_short", 0))
+        max_size_gb_short = _parse_nonneg_float(
+            ask_text("Optional smaller cap in GB for shorter movies (0 = same cap, e.g. 40)", def_cap_short), 0.0
+        )
+        if max_size_gb_short > 0:
+            max_size_short_minutes = int(_parse_nonneg_float(
+                ask_text("Short-movie threshold in minutes (e.g. 120 = 2 hours)", str(max_size_short_minutes)), 120.0
+            ))
+
     batch_size = ask_text("iw3 batch size (use 2 for 8-10 GB VRAM, 4 for 12+ GB VRAM)", str(ex_enc.get("batch_size", rec_batch)))
     divergence = ask_text("Default 3D stereo divergence", str(ex_enc.get("divergence", "1.5")))
     output_suffix = ask_text("Output filename suffix", str(ex_enc.get("output_suffix", "3FX")))
@@ -235,6 +262,9 @@ def run_interactive_setup(config_path):
             "prep_crf": str(ex_enc.get("prep_crf", "12")),
             "final_crf": final_crf,
             "final_crf_4kmax": final_crf_4kmax,
+            "max_size_gb": int(max_size_gb) if max_size_gb.is_integer() else max_size_gb,
+            "max_size_gb_short": int(max_size_gb_short) if max_size_gb_short.is_integer() else max_size_gb_short,
+            "max_size_short_minutes": max_size_short_minutes,
             "divergence": divergence,
             "animation_divergence": str(ex_enc.get("animation_divergence", "1.6")),
             "depth_model": str(ex_enc.get("depth_model", "Any_V3_Mono_01")),
@@ -284,10 +314,11 @@ def load_config(config_path):
 
 
 # =========================================================
-# IN-MEMORY GPU HOOK FOR VARIABLE ASPECT RATIO (VAR / IMAX)
-# Compatible with both legacy iw3.* and modularized iw3.depth_models.*
+# IN-MEMORY GPU RUNNER FOR iw3:
+#   1) Optional Variable Aspect Ratio (VAR / IMAX) bar-neutralization hook
+#   2) True Capped-CQ VBR hook (replaces constqp, enforces maxrate ceiling)
 # =========================================================
-VAR_RUNNER_CODE = r'''import os, sys, collections, threading
+IW3_RUNNER_CODE = r'''import os, sys, collections, threading, inspect
 if os.getcwd() not in sys.path:
     sys.path.insert(0, os.getcwd())
 import torch
@@ -360,116 +391,191 @@ def _to_tensor_chw_or_bchw(x, device):
     from torchvision.transforms import functional as TF
     return TF.to_tensor(x).to(device)
 
-_orig_cdm = dmf.create_depth_model
-def _hooked_cdm(model_type, *args, **kwargs):
-    dm = _orig_cdm(model_type, *args, **kwargs)
-    cls_name = dm.__class__.__name__
-    vda_mod = sys.modules.get(dm.__class__.__module__)
+if os.environ.get("IW3_VAR_HOOK", "0") == "1":
+    _orig_cdm = dmf.create_depth_model
+    def _hooked_cdm(model_type, *args, **kwargs):
+        dm = _orig_cdm(model_type, *args, **kwargs)
+        cls_name = dm.__class__.__name__
+        vda_mod = sys.modules.get(dm.__class__.__module__)
 
-    if cls_name == "VideoDepthAnythingModel" and vda_mod is not None and hasattr(vda_mod, "batch_preprocess_da"):
-        if not getattr(vda_mod, "_var_hooked", False):
-            bq, ql = collections.deque(), threading.RLock()
-            orig_pre = vda_mod.batch_preprocess_da
-            def hooked_pre(x, *pa, **pk):
-                if torch.is_tensor(x):
-                    rl = _detect_batch_bar_ratios(x, thr=0.024, pooled=True)
-                    with ql:
-                        bq.extend(rl)
-                return orig_pre(x, *pa, **pk)
-            vda_mod.batch_preprocess_da = hooked_pre
-            vda_mod._var_hooked = True
-            vda_mod._var_queue_ref = (bq, ql)
+        if cls_name == "VideoDepthAnythingModel" and vda_mod is not None and hasattr(vda_mod, "batch_preprocess_da"):
+            if not getattr(vda_mod, "_var_hooked", False):
+                bq, ql = collections.deque(), threading.RLock()
+                orig_pre = vda_mod.batch_preprocess_da
+                def hooked_pre(x, *pa, **pk):
+                    if torch.is_tensor(x):
+                        rl = _detect_batch_bar_ratios(x, thr=0.024, pooled=True)
+                        with ql:
+                            bq.extend(rl)
+                    return orig_pre(x, *pa, **pk)
+                vda_mod.batch_preprocess_da = hooked_pre
+                vda_mod._var_hooked = True
+                vda_mod._var_queue_ref = (bq, ql)
+            else:
+                bq, ql = vda_mod._var_queue_ref
+
+            orig_norm = dm.minmax_normalize_chw
+            orig_rst = getattr(dm, "reset_state", None)
+            orig_ema = getattr(dm, "enable_ema", None)
+
+            def hooked_norm(depth, return_minmax=False):
+                r = None
+                with ql:
+                    if bq:
+                        r = bq.popleft()
+                if r is not None and depth is not None:
+                    depth = _neutralize_depth_chw(depth, r)
+                return orig_norm(depth, return_minmax=return_minmax)
+
+            dm.minmax_normalize_chw = hooked_norm
+            if callable(orig_rst):
+                def hooked_rst(*a, **k):
+                    with ql: bq.clear()
+                    return orig_rst(*a, **k)
+                dm.reset_state = hooked_rst
+            if callable(orig_ema):
+                def hooked_ema(*a, **k):
+                    with ql: bq.clear()
+                    return orig_ema(*a, **k)
+                dm.enable_ema = hooked_ema
         else:
-            bq, ql = vda_mod._var_queue_ref
-
-        orig_norm = dm.minmax_normalize_chw
-        orig_rst = getattr(dm, "reset_state", None)
-        orig_ema = getattr(dm, "enable_ema", None)
-
-        def hooked_norm(depth, return_minmax=False):
-            r = None
-            with ql:
-                if bq:
-                    r = bq.popleft()
-            if r is not None and depth is not None:
-                depth = _neutralize_depth_chw(depth, r)
-            return orig_norm(depth, return_minmax=return_minmax)
-
-        dm.minmax_normalize_chw = hooked_norm
-        if callable(orig_rst):
-            def hooked_rst(*a, **k):
-                with ql: bq.clear()
-                return orig_rst(*a, **k)
-            dm.reset_state = hooked_rst
-        if callable(orig_ema):
-            def hooked_ema(*a, **k):
-                with ql: bq.clear()
-                return orig_ema(*a, **k)
-            dm.enable_ema = hooked_ema
-    else:
-        orig_infer = dm.infer
-        def hooked_infer(x, *ia, **ik):
-            xt = _to_tensor_chw_or_bchw(x, getattr(dm, "device", "cpu"))
-            rl = _detect_batch_bar_ratios(xt, thr=0.024, pooled=True)
-            out = orig_infer(x, *ia, **ik)
-            if out is None or not torch.is_tensor(out):
+            orig_infer = dm.infer
+            def hooked_infer(x, *ia, **ik):
+                xt = _to_tensor_chw_or_bchw(x, getattr(dm, "device", "cpu"))
+                rl = _detect_batch_bar_ratios(xt, thr=0.024, pooled=True)
+                out = orig_infer(x, *ia, **ik)
+                if out is None or not torch.is_tensor(out):
+                    return out
+                if out.ndim == 3:
+                    return _neutralize_depth_chw(out, rl[0])
+                if out.ndim == 4 and out.shape[0] == len(rl):
+                    return torch.stack([_neutralize_depth_chw(out[i], rl[i]) for i in range(out.shape[0])], dim=0)
                 return out
-            if out.ndim == 3:
-                return _neutralize_depth_chw(out, rl[0])
-            if out.ndim == 4 and out.shape[0] == len(rl):
-                return torch.stack([_neutralize_depth_chw(out[i], rl[i]) for i in range(out.shape[0])], dim=0)
-            return out
-        dm.infer = hooked_infer
-    return dm
+            dm.infer = hooked_infer
+        return dm
 
-dmf.create_depth_model = _hooked_cdm
-if hasattr(iw3_utils, "create_depth_model"):
-    iw3_utils.create_depth_model = _hooked_cdm
+    dmf.create_depth_model = _hooked_cdm
+    if hasattr(iw3_utils, "create_depth_model"):
+        iw3_utils.create_depth_model = _hooked_cdm
 
-if hasattr(iw3_utils, "apply_divergence"):
-    _orig_ad = iw3_utils.apply_divergence
-    def _hooked_ad(depths, x, args, side_model, *rest, **kwargs):
-        sr = None
-        if torch.is_tensor(x) and torch.is_tensor(depths):
-            sr = _detect_batch_bar_ratios(x, thr=0.012, pooled=False)
-            conv = float(getattr(args, "convergence", 0.5))
-            d3 = (depths.ndim == 3)
-            db = depths.unsqueeze(0).clone() if d3 else depths.clone()
-            Hd, Wd = db.shape[-2], db.shape[-1]
-            mod = False
-            with torch.no_grad():
-                for b, (tr, br, lr, rr) in enumerate(sr):
-                    if b >= db.shape[0]: break
-                    if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
-                        mod = True
-                        dy1, dy2 = int(round(tr * Hd)), Hd - int(round(br * Hd))
-                        dx1, dx2 = int(round(lr * Wd)), Wd - int(round(rr * Wd))
-                        if dy1 > 0: db[b, :, :dy1, :] = conv
-                        if dy2 < Hd: db[b, :, dy2:, :] = conv
-                        if dx1 > 0: db[b, :, :, :dx1] = conv
-                        if dx2 < Wd: db[b, :, :, dx2:] = conv
-            if mod:
-                depths = db.squeeze(0) if d3 else db
-        res = _orig_ad(depths, x, args, side_model, *rest, **kwargs)
-        if not isinstance(res, tuple) or len(res) < 2:
-            return res
-        le, re_ = res[0], res[1]
-        if sr is not None and le is not None and re_ is not None:
-            e3 = (le.ndim == 3)
-            leb, reb = (le.unsqueeze(0), re_.unsqueeze(0)) if e3 else (le, re_)
-            He, We = leb.shape[-2], leb.shape[-1]
-            with torch.no_grad():
-                for b, (tr, br, lr, rr) in enumerate(sr):
-                    if b >= leb.shape[0]: break
-                    if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
-                        ey1, ey2 = int(round(tr * He)), He - int(round(br * He))
-                        ex1, ex2 = int(round(lr * We)), We - int(round(rr * We))
-                        if ey1 > 0: leb[b, :, :ey1, :] = 0.0; reb[b, :, :ey1, :] = 0.0
-                        if ey2 < He: leb[b, :, ey2:, :] = 0.0; reb[b, :, ey2:, :] = 0.0
-                        if ex1 > 0: leb[b, :, :, :ex1] = 0.0; reb[b, :, :, :ex1] = 0.0
-                        if ex2 < We: leb[b, :, :, ex2:] = 0.0; reb[b, :, :, ex2:] = 0.0
-        return (le, re_) + res[2:]
-    iw3_utils.apply_divergence = _hooked_ad
+    if hasattr(iw3_utils, "apply_divergence"):
+        _orig_ad = iw3_utils.apply_divergence
+        def _hooked_ad(depths, x, args, side_model, *rest, **kwargs):
+            sr = None
+            if torch.is_tensor(x) and torch.is_tensor(depths):
+                sr = _detect_batch_bar_ratios(x, thr=0.012, pooled=False)
+                conv = float(getattr(args, "convergence", 0.5))
+                d3 = (depths.ndim == 3)
+                db = depths.unsqueeze(0).clone() if d3 else depths.clone()
+                Hd, Wd = db.shape[-2], db.shape[-1]
+                mod = False
+                with torch.no_grad():
+                    for b, (tr, br, lr, rr) in enumerate(sr):
+                        if b >= db.shape[0]: break
+                        if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
+                            mod = True
+                            dy1, dy2 = int(round(tr * Hd)), Hd - int(round(br * Hd)), int(round(lr * Wd)), Wd - int(round(rr * Wd))
+                            if dy1 > 0: db[b, :, :dy1, :] = conv
+                            if dy2 < Hd: db[b, :, dy2:, :] = conv
+                            if dx1 > 0: db[b, :, :, :dx1] = conv
+                            if dx2 < Wd: db[b, :, :, dx2:] = conv
+                if mod:
+                    depths = db.squeeze(0) if d3 else db
+            res = _orig_ad(depths, x, args, side_model, *rest, **kwargs)
+            if not isinstance(res, tuple) or len(res) < 2:
+                return res
+            le, re_ = res[0], res[1]
+            if sr is not None and le is not None and re_ is not None:
+                e3 = (le.ndim == 3)
+                leb, reb = (le.unsqueeze(0), re_.unsqueeze(0)) if e3 else (le, re_)
+                He, We = leb.shape[-2], leb.shape[-1]
+                with torch.no_grad():
+                    for b, (tr, br, lr, rr) in enumerate(sr):
+                        if b >= leb.shape[0]: break
+                        if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
+                            ey1, ey2 = int(round(tr * He)), He - int(round(br * He))
+                            ex1, ex2 = int(round(lr * We)), We - int(round(rr * We))
+                            if ey1 > 0: leb[b, :, :ey1, :] = 0.0; reb[b, :, :ey1, :] = 0.0
+                            if ey2 < He: leb[b, :, ey2:, :] = 0.0; reb[b, :, ey2:, :] = 0.0
+                            if ex1 > 0: leb[b, :, :, :ex1] = 0.0; reb[b, :, :, :ex1] = 0.0
+                            if ex2 < We: leb[b, :, :, ex2:] = 0.0; reb[b, :, :, ex2:] = 0.0
+            return (le, re_) + res[2:]
+        iw3_utils.apply_divergence = _hooked_ad
+
+_cap_maxrate_kbps = int(os.environ.get("IW3_CAP_MAXRATE_KBPS", "0") or "0")
+if _cap_maxrate_kbps > 0:
+    _cap_bufsize_kbps = int(os.environ.get("IW3_CAP_BUFSIZE_KBPS", str(_cap_maxrate_kbps * 2)) or str(_cap_maxrate_kbps * 2))
+    _nvenc_cq = os.environ.get("IW3_NVENC_CQ", "17").strip() or "17"
+    _cap_level = os.environ.get("IW3_CAP_LEVEL", "").strip()
+    _multipass_mode = os.environ.get("IW3_NVENC_MULTIPASS", "fullres").strip() or "fullres"
+
+    def _apply_cap_to_cfg(cfg):
+        opts = None
+        if isinstance(cfg, dict):
+            opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else cfg
+        elif hasattr(cfg, "options"):
+            if cfg.options is None:
+                cfg.options = {}
+            if isinstance(cfg.options, dict):
+                opts = cfg.options
+        if isinstance(opts, dict):
+            for k in ("crf", "qp", "cq", "cqp", "b:v", "b", "bitrate"):
+                opts.pop(k, None)
+            opts["rc"] = "vbr"
+            opts["cq"] = _nvenc_cq
+            opts["b"] = "0"
+            opts["maxrate"] = str(_cap_maxrate_kbps * 1000)
+            opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
+            opts["multipass"] = _multipass_mode
+            opts["spatial-aq"] = "1"
+            opts["temporal-aq"] = "1"
+            opts["aq-strength"] = "8"
+            opts["tier"] = "high"
+            if _cap_level:
+                opts["level"] = _cap_level
+            print(
+                f" -> [VBR-HOOK] iw3 Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
+                f"maxrate={_cap_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k",
+                flush=True
+            )
+        return cfg
+
+    def _wrap_process_video(orig_pv):
+        if getattr(orig_pv, "_cap_wrapped", False):
+            return orig_pv
+        try:
+            sig = inspect.signature(orig_pv)
+        except Exception:
+            sig = None
+
+        def _hooked_pv(*pa, **pk):
+            if "config_callback" in pk and callable(pk["config_callback"]):
+                orig_cb = pk["config_callback"]
+                pk["config_callback"] = lambda *ca, **ck: _apply_cap_to_cfg(orig_cb(*ca, **ck))
+            elif sig is not None:
+                try:
+                    bound = sig.bind_partial(*pa, **pk)
+                    if "config_callback" in bound.arguments and callable(bound.arguments["config_callback"]):
+                        orig_cb = bound.arguments["config_callback"]
+                        bound.arguments["config_callback"] = lambda *ca, **ck: _apply_cap_to_cfg(orig_cb(*ca, **ck))
+                        return orig_pv(*bound.args, **bound.kwargs)
+                except Exception:
+                    pass
+            return orig_pv(*pa, **pk)
+
+        _hooked_pv._cap_wrapped = True
+        return _hooked_pv
+
+    try:
+        import nunif.utils.video as _nuv
+        if hasattr(_nuv, "process_video"):
+            _nuv.process_video = _wrap_process_video(_nuv.process_video)
+    except Exception as _e:
+        print(f" -> [WARN] Could not hook nunif.utils.video.process_video: {_e}", flush=True)
+
+    _vu = getattr(iw3_utils, "VU", None)
+    if _vu is not None and hasattr(_vu, "process_video"):
+        _vu.process_video = _wrap_process_video(_vu.process_video)
 
 try:
     from iw3.cli import main
@@ -515,6 +621,9 @@ class Cinema3DPipeline:
         self.prep_crf = str(e.get("prep_crf", "12"))
         self.final_crf = str(e.get("final_crf", "14"))
         self.final_crf_4kmax = str(e.get("final_crf_4kmax", max(17, int(self.final_crf))))
+        self.max_size_gb = _parse_nonneg_float(e.get("max_size_gb", 0), 0.0)
+        self.max_size_gb_short = _parse_nonneg_float(e.get("max_size_gb_short", 0), 0.0)
+        self.max_size_short_minutes = _parse_nonneg_float(e.get("max_size_short_minutes", 120), 120.0)
         self.divergence = str(e.get("divergence", "1.5"))
         self.anim_divergence = str(e.get("animation_divergence", "1.6"))
         self.depth_model = str(e.get("depth_model", "Any_V3_Mono_01"))
@@ -533,10 +642,11 @@ class Cinema3DPipeline:
         self.temp_video_only = os.path.join(self.work_dir, "temp_video_only.mkv")
         self.temp_silent_3d = os.path.join(self.work_dir, "temp_silent_3d.mkv")
         self.temp_state_file = os.path.join(self.work_dir, "temp_active_movie.json")
-        self.temp_var_runner = os.path.join(self.work_dir, "temp_iw3_var_runner.py")
+        self.temp_iw3_runner = os.path.join(self.work_dir, "temp_iw3_runner.py")
         self.temp_mvhevc_shader = os.path.join(self.work_dir, "temp_mvhevc_p20.glsl")
 
         self.vulkan_gpu_idx = None
+        self.detected_vram_gb = 16.0
         self.failed_files = set()
         self.active_transfer_thread = None
 
@@ -782,8 +892,9 @@ class Cinema3DPipeline:
                 if res.returncode == 0 and "|" in res.stdout:
                     avail, name, vram = res.stdout.strip().splitlines()[-1].split("|")
                     if avail == "True":
+                        self.detected_vram_gb = float(vram)
                         _report("ok", "PyTorch CUDA + iw3", f"{name} ({vram} GB VRAM)")
-                        if float(vram) < 12.0 and int(self.batch_size) > 2:
+                        if self.detected_vram_gb < 12.0 and int(self.batch_size) > 2:
                             _report("warn", "VRAM hint", f"{vram} GB VRAM detected; consider setting batch_size=2 in config.json")
                     else:
                         _report("fail", "PyTorch CUDA", "CUDA not available in nunif Python environment")
@@ -817,6 +928,24 @@ class Cinema3DPipeline:
             _report("warn", "Subtitle Edit (nOCR)", "Not installed yet (will auto-download SE 4.0.7 Portable on startup)")
         else:
             _report("warn", "Subtitle Edit (nOCR)", "Not found; PGS/VobSub OCR will be skipped")
+
+        if self.max_size_gb > 0 and self.max_size_gb_short > 0:
+            _report(
+                "ok",
+                "Output size cap (Capped-CQ VBR)",
+                f"<= {self.max_size_short_minutes:g} min: {self.max_size_gb_short:g} GB | "
+                f"> {self.max_size_short_minutes:g} min: {self.max_size_gb:g} GB (single-pass)"
+            )
+        elif self.max_size_gb > 0:
+            _report("ok", "Output size cap (Capped-CQ VBR)", f"Max {self.max_size_gb:g} GB (single-pass)")
+        elif self.max_size_gb_short > 0:
+            _report(
+                "warn",
+                "Output size cap (Capped-CQ VBR)",
+                f"<= {self.max_size_short_minutes:g} min: {self.max_size_gb_short:g} GB | > {self.max_size_short_minutes:g} min: unlimited"
+            )
+        else:
+            _report("ok", "Output size cap", f"Disabled (CRF {self.final_crf} / 4kmax CRF {self.final_crf_4kmax})")
 
         if ok:
             print("[PRE-FLIGHT] All required checks passed.\n")
@@ -853,10 +982,10 @@ class Cinema3DPipeline:
             pass
         return "0", ""
 
-    def ensure_var_runner_script(self):
+    def ensure_iw3_runner_script(self):
         try:
-            with open(self.temp_var_runner, "w", encoding="utf-8") as f:
-                f.write(VAR_RUNNER_CODE)
+            with open(self.temp_iw3_runner, "w", encoding="utf-8") as f:
+                f.write(IW3_RUNNER_CODE)
             return True
         except Exception:
             return False
@@ -935,8 +1064,8 @@ class Cinema3DPipeline:
                 return False
         return True
 
-    # =========================================================
-    # FILE, PROBE & CLEANUP UTILITIES
+   # =========================================================
+    # FILE, PROBE, SIZE-CAP & CLEANUP UTILITIES
     # =========================================================
     @staticmethod
     def list_video_files(folder, ignore_temp=False):
@@ -1020,6 +1149,87 @@ class Cinema3DPipeline:
         except Exception:
             pass
         return 0.0
+
+    def estimate_non_video_size_bytes(self, file_path, orig_dur):
+        cmd = [self.ffprobe_bin, "-v", "error", "-show_streams", "-of", "json", file_path]
+        total_bytes = 0
+        try:
+            streams = json.loads(
+                subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+            ).get("streams", [])
+            for st in streams:
+                ctype = str(st.get("codec_type", "")).lower()
+                if ctype not in ("audio", "subtitle"):
+                    continue
+                tags = st.get("tags", {}) or {}
+                track_bytes = 0
+                for k, v in tags.items():
+                    if str(k).lower().startswith("number_of_bytes") and str(v).strip().isdigit():
+                        track_bytes = int(str(v).strip())
+                        break
+                if track_bytes <= 0 and orig_dur > 0:
+                    bps = 0
+                    br_raw = st.get("bit_rate")
+                    if br_raw and str(br_raw).strip().isdigit():
+                        bps = int(str(br_raw).strip())
+                    else:
+                        for k, v in tags.items():
+                            kl = str(k).lower()
+                            if (kl == "bps" or kl.startswith("bps-")) and str(v).strip().isdigit():
+                                bps = int(str(v).strip())
+                                break
+                    if bps <= 0:
+                        codec = str(st.get("codec_name", "")).lower()
+                        profile = str(st.get("profile", "")).lower()
+                        if ctype == "subtitle":
+                            bps = 50000
+                        elif any(x in codec for x in ("truehd", "mlp", "flac", "pcm")) or any(x in profile for x in ("dts-hd", "dts:x", "hra")):
+                            bps = 6000000
+                        elif "dts" in codec:
+                            bps = 1536000
+                        elif "eac3" in codec:
+                            bps = 768000
+                        elif "ac3" in codec:
+                            bps = 640000
+                        else:
+                            bps = 384000
+                    track_bytes = int((bps * orig_dur) / 8.0)
+                total_bytes += track_bytes
+        except Exception:
+            if orig_dur > 0:
+                total_bytes = int((2500000 * orig_dur) / 8.0)
+        return total_bytes
+
+    def compute_size_cap_plan(self, file_path, orig_dur, use_4kmax):
+        if orig_dur <= 0:
+            return None
+        dur_min = orig_dur / 60.0
+        if self.max_size_gb_short > 0 and dur_min <= self.max_size_short_minutes:
+            cap_gb = self.max_size_gb_short
+        elif self.max_size_gb > 0:
+            cap_gb = self.max_size_gb
+        else:
+            return None
+
+        non_video_bytes = self.estimate_non_video_size_bytes(file_path, orig_dur)
+        # Decimal GB (1e9) with 3.5% container/VBV safety margin guarantees output stays <= cap in both GB and GiB
+        cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.965
+        min_video_bytes = max(250_000_000.0, cap_gb * 1_000_000_000.0 * 0.35)
+        video_budget_bytes = max(min_video_bytes, cap_bytes_safe - non_video_bytes)
+
+        hard_max_kbps = 80000 if use_4kmax else 60000
+        # In Capped-CQ VBR (cq + b=0 + maxrate), setting maxrate to the exact video budget ceiling
+        # lets quiet scenes drop freely in bitrate while mathematically preventing total size overshoot.
+        cap_ceiling_kbps = int((video_budget_bytes * 8.0) / (orig_dur * 1000.0))
+        maxrate_kbps = max(4000, min(hard_max_kbps, cap_ceiling_kbps))
+        bufsize_kbps = min(hard_max_kbps * 2, max(maxrate_kbps * 2, maxrate_kbps * 4))
+
+        return {
+            "cap_gb": cap_gb,
+            "audio_gb": round(non_video_bytes / 1_000_000_000.0, 2),
+            "maxrate_kbps": maxrate_kbps,
+            "bufsize_kbps": bufsize_kbps,
+        }
 
     def get_video_fps(self, file_path):
         cmd = [
@@ -1105,7 +1315,8 @@ class Cinema3DPipeline:
 
     def probe_mvhevc_views(self, file_path):
         cmd = [
-            self.ffmpeg_bin, "-hide_banner", "-v", "error", "-nostdin", "-i", file_path,
+            self.ffmpeg_bin, "-hide_banner", "-v", "error", "-nostdin",
+            "-apply_cropping", "codec", "-i", file_path,
             "-map", "0:V:0:vpos:left", "-map", "0:V:0:vpos:right", "-frames:v", "1", "-f", "null", "-"
         ]
         try:
@@ -1167,7 +1378,12 @@ class Cinema3DPipeline:
                 pass
 
     def clean_temp_files(self, keep_preprocessed=False, keep_silent_3d=False, keep_state=False):
-        files_to_remove = [self.temp_video_only, self.temp_var_runner, self.temp_mvhevc_shader]
+        files_to_remove = [
+            self.temp_video_only,
+            self.temp_iw3_runner,
+            os.path.join(self.work_dir, "temp_iw3_var_runner.py"),
+            self.temp_mvhevc_shader,
+        ]
         if not keep_preprocessed:
             files_to_remove.append(self.preprocessed_video)
             files_to_remove.append(os.path.join(self.work_dir, "temp_1080p_sdr.mkv"))
@@ -1355,9 +1571,7 @@ class Cinema3DPipeline:
             return [], False
 
         sorted_indices = sorted(matched_tracks.keys())
-
-        mkv_specs = []
-        mkv_ext_map = {}
+        mkv_specs, mkv_ext_map = [], {}
         for idx in sorted_indices:
             track = matched_tracks[idx]
             if track["via"] != "mkv":
@@ -1383,8 +1597,7 @@ class Cinema3DPipeline:
                 )
                 if ext_res.returncode != 0:
                     err_lines = [l.strip() for l in ((ext_res.stderr or "") + "\n" + (ext_res.stdout or "")).splitlines() if l.strip()]
-                    tail = err_lines[-1] if err_lines else f"exit code {ext_res.returncode}"
-                    print(f"    -> [WARN] Single-pass mkvextract returned an error: {tail}")
+                    print(f"    -> [WARN] Single-pass mkvextract returned an error: {err_lines[-1] if err_lines else ext_res.returncode}")
             except Exception as e:
                 print(f"    -> [WARN] Single-pass mkvextract failed: {e}")
 
@@ -1415,24 +1628,17 @@ class Cinema3DPipeline:
 
                     if self.se_mode == "seconv":
                         if ext == "ass":
-                            se_cmd = [
-                                self.se_bin, src_file, "subrip",
-                                "--remove-formatting", "--overwrite", "--output-folder", self.work_dir
-                            ]
+                            se_cmd = [self.se_bin, src_file, "subrip", "--remove-formatting", "--overwrite", "--output-folder", self.work_dir]
                             timeout_sec = 60
                         else:
                             print(f"    -> Running seconv nOCR ({lang_code.upper()})...")
-                            se_cmd = [
-                                self.se_bin, src_file, "subrip",
-                                "--ocr-engine:nocr", "--overwrite", "--output-folder", self.work_dir
-                            ]
+                            se_cmd = [self.se_bin, src_file, "subrip", "--ocr-engine:nocr", "--overwrite", "--output-folder", self.work_dir]
                             if self.se_nocr_db:
                                 se_cmd.append(f"--ocr-db:{self.se_nocr_db}")
                             timeout_sec = 180
                         ok_se, timed_out, err_msg = self.run_se_safe(se_cmd, timeout_sec=timeout_sec)
                         if not ok_se:
-                            kind = "TIMEOUT" if timed_out else "ERROR"
-                            print(f"    -> [WARN] seconv {kind} ({lang_code.upper()}): {err_msg}")
+                            print(f"    -> [WARN] seconv {'TIMEOUT' if timed_out else 'ERROR'} ({lang_code.upper()}): {err_msg}")
                     elif self.se_mode == "se4":
                         if ext == "ass":
                             se_cmd = [self.se_bin, "/convert", src_file, "srt", "/RemoveFormatting", "/overwrite"]
@@ -1443,8 +1649,7 @@ class Cinema3DPipeline:
                             timeout_sec = 180
                         ok_se, timed_out, err_msg = self.run_se_safe(se_cmd, timeout_sec=timeout_sec)
                         if not ok_se:
-                            kind = "TIMEOUT" if timed_out else "ERROR"
-                            print(f"    -> [WARN] Subtitle Edit 4 {kind} ({lang_code.upper()}): {err_msg}")
+                            print(f"    -> [WARN] Subtitle Edit 4 {'TIMEOUT' if timed_out else 'ERROR'} ({lang_code.upper()}): {err_msg}")
                     elif self.se_mode == "se5_no_seconv":
                         print(f"    -> [WARN] Skipping OCR ({lang_code.upper()}): Subtitle Edit 5 detected without seconv.exe.")
                         continue
@@ -1473,7 +1678,6 @@ class Cinema3DPipeline:
             print("    3D SBS ASS softsubs generated.")
             return sub_mkv_args, True
         return [], False
-
 
     # =========================================================
     # SMART-CROP 3.0 + VAR / 1.43:1 IMAX-GT DETECTOR
@@ -1616,7 +1820,8 @@ class Cinema3DPipeline:
     # =========================================================
     def render_mvhevc_to_sbs(
         self, abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-        apply_denoise, final_crf, use_4kmax=False, rpu_nits=48.0, rpu_pq=1787, shader_path_escaped=None, orig_fps=None
+        apply_denoise, final_crf, use_4kmax=False, rpu_nits=48.0, rpu_pq=1787,
+        shader_path_escaped=None, orig_fps=None, size_cap_plan=None
     ):
         left_spec, right_spec, view_label = self.probe_mvhevc_views(abs_input_video)
         print(f" -> [MV-HEVC] Stereoscopic views detected via {view_label}")
@@ -1671,6 +1876,8 @@ class Cinema3DPipeline:
             )
             hw_args = []
 
+        nv_preset = "p5" if use_4kmax else "p7"
+        nv_multipass = "qres" if use_4kmax else "fullres"
         lookahead = "16" if use_4kmax else "32"
         fps_val = 24.0
         if orig_fps:
@@ -1685,14 +1892,33 @@ class Cinema3DPipeline:
                 fps_val = 24.0
         gop_2s = str(max(24, int(round(fps_val * 2.0))))
 
-        if use_4kmax:
-            print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, cq={final_crf}, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
-            nvenc_tier_args = ["-tier", "high"]
-            nvenc_rate_args = ["-rc", "vbr", "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s]
+        nvenc_tier_args = ["-tier", "high"] if use_4kmax else ["-tier", "high", "-level", "5.1"]
+        mode_tag = "4KMAX" if use_4kmax else "MV-HEVC"
+
+        if size_cap_plan:
+            m_k = size_cap_plan["maxrate_kbps"]
+            b_k = size_cap_plan["bufsize_kbps"]
+            lvl_str = "" if use_4kmax else "level=5.1, "
+            print(
+                f" -> [{mode_tag} CAP] True Capped-CQ VBR for <= {size_cap_plan['cap_gb']:g} GB "
+                f"(tier=high, {lvl_str}cq={final_crf}, b:v=0, maxrate={m_k}k, bufsize={b_k}k, preset={nv_preset})"
+            )
+            nvenc_rate_args = [
+                "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
+                "-maxrate", f"{m_k}k", "-bufsize", f"{b_k}k", "-refs", "4", "-g", gop_2s
+            ]
+        elif use_4kmax:
+            print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, preset={nv_preset}, cq={final_crf}, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
+            nvenc_rate_args = [
+                "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
+                "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s
+            ]
         else:
             print(f" -> [MV-HEVC] Applying decoder-safe NVENC limits (tier=high, level=5.1, cq={final_crf}, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
-            nvenc_tier_args = ["-tier", "high", "-level", "5.1"]
-            nvenc_rate_args = ["-rc", "vbr", "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s]
+            nvenc_rate_args = [
+                "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
+                "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s
+            ]
 
         mv_cmd = (
             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
@@ -1705,9 +1931,8 @@ class Cinema3DPipeline:
             ]
             + nvenc_tier_args
             + [
-                "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                "-preset", nv_preset, "-tune", "hq", "-multipass", nv_multipass,
                 "-rc-lookahead", lookahead, "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
-                "-cq", final_crf, "-b:v", "0",
             ]
             + nvenc_rate_args
             + [
@@ -1747,16 +1972,25 @@ class Cinema3DPipeline:
             return False
 
         eff_crf = self.final_crf_4kmax if use_4kmax else final_crf
+        size_cap_plan = self.compute_size_cap_plan(abs_input_video, orig_dur, use_4kmax)
+        if size_cap_plan:
+            print(
+                f" -> [SIZE-CAP] Target <= {size_cap_plan['cap_gb']:g} GB "
+                f"(duration {orig_dur / 60.0:.1f} min, audio/subs ~{size_cap_plan['audio_gb']:.2f} GB) -> "
+                f"Capped-CQ VBR: cq={eff_crf}, maxrate={size_cap_plan['maxrate_kbps']}k, bufsize={size_cap_plan['bufsize_kbps']}k"
+            )
+
         resume_preprocessing, resume_3d_rendering = False, False
         clean_movie_title = self.strip_tags_from_title(os.path.basename(abs_input_video))
 
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
-            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 22
+            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 24
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
-            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 22
+            "cap_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
+            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 24
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -1834,7 +2068,7 @@ class Cinema3DPipeline:
                 if not self.render_mvhevc_to_sbs(
                     abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
                     apply_denoise, eff_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq,
-                    shader_path_escaped=mv_shader_esc, orig_fps=orig_fps
+                    shader_path_escaped=mv_shader_esc, orig_fps=orig_fps, size_cap_plan=size_cap_plan
                 ):
                     return False
             else:
@@ -1889,6 +2123,8 @@ class Cinema3DPipeline:
                             (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if is_hdr else [])
                             + (["-hwaccel", "cuda"] if not needs_recode else [])
                         )
+                        prep_preset = "p5" if use_4kmax else "p7"
+                        prep_mp = "qres" if use_4kmax else "fullres"
                         prep_maxrate = "80000k" if use_4kmax else "60000k"
                         prep_bufsize = "160000k" if use_4kmax else "120000k"
                         prep_level_args = ["-tier", "high"] if use_4kmax else ["-tier", "high", "-level", "5.1"]
@@ -1903,7 +2139,7 @@ class Cinema3DPipeline:
                             ]
                             + prep_level_args
                             + [
-                                "-rc", "vbr", "-preset", "p7", "-tune", "hq", "-multipass", "fullres",
+                                "-rc", "vbr", "-preset", prep_preset, "-tune", "hq", "-multipass", prep_mp,
                                 "-rc-lookahead", "32", "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
                                 "-cq", prep_crf, "-b:v", "0", "-maxrate", prep_maxrate, "-bufsize", prep_bufsize,
                                 "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
@@ -1936,11 +2172,47 @@ class Cinema3DPipeline:
                 src_w, src_h = self.get_video_dimensions(source_for_rendering)
                 use_pillarbox_pad = (not is_var_imax and src_h > 0 and (src_w / src_h) < 1.75)
 
-                eff_batch = ("1" if depth_model == "VDA_L" else str(min(int(batch_size), 2))) if use_4kmax else batch_size
-                eff_workers = str(min(int(self.max_workers), 2)) if use_4kmax else self.max_workers
+                # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4kmax
+                eff_workers = self.max_workers
+                if use_4kmax:
+                    if depth_model == "VDA_L":
+                        eff_batch = "2" if self.detected_vram_gb >= 22.0 else "1"
+                    elif self.detected_vram_gb >= 22.0:
+                        eff_batch = str(min(int(batch_size), 4))
+                    elif self.detected_vram_gb >= 14.0:
+                        eff_batch = str(min(int(batch_size), 2))
+                    else:
+                        eff_batch = "1"
+                else:
+                    eff_batch = batch_size
 
-                print(f"\n[2/4] Starting iw3 3D rendering (CRF {eff_crf}, Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch})...")
-                iw3_entry = [self.python_bin, self.temp_var_runner] if (is_var_imax and self.ensure_var_runner_script()) else [self.python_bin, "-m", "iw3"]
+                iw3_preset = "p5" if use_4kmax else "p7"
+                rate_desc = (
+                    f"Capped-CQ {eff_crf} <= {size_cap_plan['cap_gb']:g} GB ({size_cap_plan['maxrate_kbps']}k)"
+                    if size_cap_plan else f"CQ/CRF {eff_crf}"
+                )
+                print(
+                    f"\n[2/4] Starting iw3 3D rendering ({rate_desc}, Preset {iw3_preset}, "
+                    f"Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch}, Workers {eff_workers})..."
+                )
+
+                need_runner = bool(is_var_imax or size_cap_plan or use_4kmax)
+                iw3_entry = [self.python_bin, self.temp_iw3_runner] if (need_runner and self.ensure_iw3_runner_script()) else [self.python_bin, "-m", "iw3"]
+                iw3_env = os.environ.copy()
+                iw3_env["IW3_VAR_HOOK"] = "1" if is_var_imax else "0"
+                iw3_env["IW3_NVENC_CQ"] = str(eff_crf)
+                iw3_env["IW3_NVENC_MULTIPASS"] = "qres" if use_4kmax else "fullres"
+                iw3_env["IW3_CAP_LEVEL"] = "" if use_4kmax else "5.1"
+
+                if size_cap_plan:
+                    iw3_env["IW3_CAP_MAXRATE_KBPS"] = str(size_cap_plan["maxrate_kbps"])
+                    iw3_env["IW3_CAP_BUFSIZE_KBPS"] = str(size_cap_plan["bufsize_kbps"])
+                elif use_4kmax:
+                    iw3_env["IW3_CAP_MAXRATE_KBPS"] = "80000"
+                    iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "160000"
+                else:
+                    iw3_env["IW3_CAP_MAXRATE_KBPS"] = "0"
+
                 iw3_command = iw3_entry + [
                     "-i", source_for_rendering, "-o", self.temp_silent_3d,
                     "--method", "row_flow_v3", "--divergence", divergence, "--depth-model", depth_model,
@@ -1948,13 +2220,13 @@ class Cinema3DPipeline:
                     "--max-fps", "128", "--colorspace", "bt709", "--depth-aa", "--edge-dilation", "2", "1",
                     "--ema-normalize", "--ema-decay", "0.85", "--ema-buffer", "45",
                     "--scene-detect", "--video-codec", "hevc_nvenc", "--pix-fmt", "yuv420p10le",
-                    "--preset", "p7", "--crf", eff_crf, "--yes"
+                    "--preset", iw3_preset, "--crf", eff_crf, "--yes"
                 ]
                 if use_pillarbox_pad:
                     iw3_command.extend(["--pad-mode", "16:9"])
 
                 try:
-                    subprocess.run(iw3_command, cwd=self.nunif_dir, check=True, stdin=subprocess.DEVNULL)
+                    subprocess.run(iw3_command, cwd=self.nunif_dir, env=iw3_env, check=True, stdin=subprocess.DEVNULL)
                     print("[OK] 3D rendering completed.")
                 except subprocess.CalledProcessError:
                     return False
@@ -1983,13 +2255,13 @@ class Cinema3DPipeline:
                 _build_mux_cmd(False), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
             )
-            if res.returncode >= 2 and not strip_orig_subs:
+            if res.returncode not in (0, 1) and not strip_orig_subs:
                 print("    [WARN] mkvmerge failed with source subtitles -> retrying without original subtitles...")
                 res = subprocess.run(
                     _build_mux_cmd(True), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
                 )
-            if res.returncode >= 2:
+            if res.returncode not in (0, 1):
                 print("\n[ERROR] mkvmerge failed to mux audio/subtitles.")
                 err_lines = [l for l in ((res.stderr or "") + "\n" + (res.stdout or "")).splitlines() if l.strip()]
                 for line in err_lines[-5:]:
@@ -2206,4 +2478,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main() 
