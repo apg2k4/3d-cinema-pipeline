@@ -11,7 +11,7 @@ import time
 import urllib.request
 import zipfile
 
-APP_BANNER = "3D CINEMA BATCH GENERATOR (2D-to-3D + VAR-IMAX + MV-HEVC + 4KMAX)"
+APP_BANNER = "3D CINEMA BATCH GENERATOR (2D-to-3D + VAR-IMAX + MV-HEVC + 4KHSBS + 4KMAX)"
 VIDEO_EXTS = (".mkv", ".mp4", ".mov", ".m4v")
 SE_URL = "https://github.com/SubtitleEdit/subtitleedit/releases/download/4.0.7/SE407.zip"
 VDA_MODEL_URL = "https://huggingface.co/depth-anything/Video-Depth-Anything-Large/resolve/main/video_depth_anything_vitl.pth"
@@ -113,7 +113,7 @@ def run_interactive_setup(config_path):
     customize_dirs = input("Customize each of the 4 folders individually? [y/N]: ").strip().lower() in ("y", "yes")
     if customize_dirs:
         watch_dir = ask_path("  1) Watch folder (drop source movies here)", ex_paths.get("watch_dir") or os.path.join(base_dir, "input"))
-        final_dir = ask_path("  2) Final output folder (completed 3FX MKVs)", ex_paths.get("final_dir") or os.path.join(base_dir, "finished"))
+        final_dir = ask_path("  2) Final output folder (completed 3D MKVs)", ex_paths.get("final_dir") or os.path.join(base_dir, "finished"))
         while _same_path(watch_dir, final_dir):
             print("  -> [ERROR] final_dir cannot be identical to watch_dir (would cause an infinite loop).")
             final_dir = ask_path("  2) Final output folder (must differ from watch folder)", os.path.join(base_dir, "finished"))
@@ -191,7 +191,8 @@ def run_interactive_setup(config_path):
     else:
         rec_batch = ex_enc.get("batch_size", "4")
 
-    final_crf = ask_text("Output quality CRF (lower = higher quality/bitrate, 12-16 recommended)", str(ex_enc.get("final_crf", "14")))
+    final_crf = ask_text("Output quality CRF for 1080p Full-SBS (lower = higher quality, 12-16 recommended)", str(ex_enc.get("final_crf", "14")))
+    final_crf_4khsbs = ask_text("Output quality CRF for 4khsbs (3840x2160 Half-SBS for AR glasses/4K TV, 15-17 recommended)", str(ex_enc.get("final_crf_4khsbs", "16")))
     final_crf_4kmax = ask_text("Output quality CRF for 4kmax (7680x2160 VR/8K, 16-18 recommended)", str(ex_enc.get("final_crf_4kmax", "17")))
 
     def_cap = str(ex_enc.get("max_size_gb", 0))
@@ -213,8 +214,15 @@ def run_interactive_setup(config_path):
     batch_size = ask_text("iw3 batch size (use 2 for 8-10 GB VRAM, 4 for 12+ GB VRAM)", str(ex_enc.get("batch_size", rec_batch)))
     divergence = ask_text("Default 3D stereo divergence", str(ex_enc.get("divergence", "1.5")))
     output_suffix = ask_text("Output filename suffix", str(ex_enc.get("output_suffix", "3FX")))
-    def_4k_str = "y" if ex_enc.get("default_4kmax", False) else "N"
-    default_4kmax = ask_text("Always output Dual-4K (7680x2160) for VR/8K displays by default? [y/N]", def_4k_str).lower() in ("y", "yes", "true", "1")
+
+    print("\n  Default 3D output format (can always be overridden per file via '4khsbs' / '4kmax' tags):")
+    print("    1) 1080p Full-SBS (3840x1080) — projectors / CoreELEC / 3FX")
+    print("    2) 4K Half-SBS (3840x2160, 4khsbs) — AR glasses & 4K 3D TVs")
+    print("    3) Dual-4K Full-SBS (7680x2160, 4kmax) — VR headsets & 8K displays")
+    def_fmt_choice = "3" if ex_enc.get("default_4kmax", False) else ("2" if ex_enc.get("default_4khsbs", False) else "1")
+    fmt_choice = ask_text("Select default 3D output format", def_fmt_choice)
+    default_4khsbs = (fmt_choice == "2")
+    default_4kmax = (fmt_choice == "3")
 
     # --- STEP 4: FORCED SUBTITLES ---
     print("\n--- Step 4/4: 3D Forced Subtitle Languages ---")
@@ -261,6 +269,7 @@ def run_interactive_setup(config_path):
             "output_suffix": output_suffix,
             "prep_crf": str(ex_enc.get("prep_crf", "12")),
             "final_crf": final_crf,
+            "final_crf_4khsbs": final_crf_4khsbs,
             "final_crf_4kmax": final_crf_4kmax,
             "max_size_gb": int(max_size_gb) if max_size_gb.is_integer() else max_size_gb,
             "max_size_gb_short": int(max_size_gb_short) if max_size_gb_short.is_integer() else max_size_gb_short,
@@ -273,6 +282,7 @@ def run_interactive_setup(config_path):
             "max_workers": str(ex_enc.get("max_workers", "4")),
             "vda_resolution": str(ex_enc.get("vda_resolution", "448")),
             "vda_batch_size": str(ex_enc.get("vda_batch_size", "2")),
+            "default_4khsbs": default_4khsbs,
             "default_4kmax": default_4kmax,
         },
         "subtitles": subtitles,
@@ -474,7 +484,8 @@ if os.environ.get("IW3_VAR_HOOK", "0") == "1":
                         if b >= db.shape[0]: break
                         if tr > 0.0 or br > 0.0 or lr > 0.0 or rr > 0.0:
                             mod = True
-                            dy1, dy2 = int(round(tr * Hd)), Hd - int(round(br * Hd)), int(round(lr * Wd)), Wd - int(round(rr * Wd))
+                            dy1, dy2 = int(round(tr * Hd)), Hd - int(round(br * Hd))
+                            dx1, dx2 = int(round(lr * Wd)), Wd - int(round(rr * Wd))
                             if dy1 > 0: db[b, :, :dy1, :] = conv
                             if dy2 < Hd: db[b, :, dy2:, :] = conv
                             if dx1 > 0: db[b, :, :, :dx1] = conv
@@ -620,6 +631,7 @@ class Cinema3DPipeline:
         self.output_suffix = e.get("output_suffix", "3FX")
         self.prep_crf = str(e.get("prep_crf", "12"))
         self.final_crf = str(e.get("final_crf", "14"))
+        self.final_crf_4khsbs = str(e.get("final_crf_4khsbs", max(16, int(self.final_crf))))
         self.final_crf_4kmax = str(e.get("final_crf_4kmax", max(17, int(self.final_crf))))
         self.max_size_gb = _parse_nonneg_float(e.get("max_size_gb", 0), 0.0)
         self.max_size_gb_short = _parse_nonneg_float(e.get("max_size_gb_short", 0), 0.0)
@@ -632,6 +644,7 @@ class Cinema3DPipeline:
         self.max_workers = str(e.get("max_workers", "4"))
         self.vda_resolution = str(e.get("vda_resolution", "448"))
         self.vda_batch_size = str(e.get("vda_batch_size", "2"))
+        self.default_4khsbs = bool(e.get("default_4khsbs", False))
         self.default_4kmax = bool(e.get("default_4kmax", False))
 
         self.subtitle_profiles = cfg.get("subtitles", [
@@ -929,6 +942,15 @@ class Cinema3DPipeline:
         else:
             _report("warn", "Subtitle Edit (nOCR)", "Not found; PGS/VobSub OCR will be skipped")
 
+        if self.default_4kmax and self.default_4khsbs:
+            _report("warn", "Default 3D format", "Both default_4kmax and default_4khsbs are true -> using 4kmax (7680x2160 Full-SBS)")
+        elif self.default_4kmax:
+            _report("ok", "Default 3D format", "Dual-4K Full-SBS (7680x2160, 4kmax)")
+        elif self.default_4khsbs:
+            _report("ok", "Default 3D format", "4K Half-SBS (3840x2160, 4khsbs -> AR glasses / 4K TV)")
+        else:
+            _report("ok", "Default 3D format", "1080p Full-SBS (3840x1080, standard)")
+
         if self.max_size_gb > 0 and self.max_size_gb_short > 0:
             _report(
                 "ok",
@@ -945,7 +967,11 @@ class Cinema3DPipeline:
                 f"<= {self.max_size_short_minutes:g} min: {self.max_size_gb_short:g} GB | > {self.max_size_short_minutes:g} min: unlimited"
             )
         else:
-            _report("ok", "Output size cap", f"Disabled (CRF {self.final_crf} / 4kmax CRF {self.final_crf_4kmax})")
+            _report(
+                "ok",
+                "Output size cap",
+                f"Disabled (CRF {self.final_crf} / 4khsbs CRF {self.final_crf_4khsbs} / 4kmax CRF {self.final_crf_4kmax})"
+            )
 
         if ok:
             print("[PRE-FLIGHT] All required checks passed.\n")
@@ -1064,7 +1090,7 @@ class Cinema3DPipeline:
                 return False
         return True
 
-   # =========================================================
+    # =========================================================
     # FILE, PROBE, SIZE-CAP & CLEANUP UTILITIES
     # =========================================================
     @staticmethod
@@ -1421,12 +1447,12 @@ class Cinema3DPipeline:
         for ext in VIDEO_EXTS:
             while cleaned.lower().endswith(ext):
                 cleaned = cleaned[:-len(ext)].strip()
-        for tag in ("nocrop", "imax", "var", "mvhevc", "4kmax", "grain", "animation", "vda", "3d", "sbs", "hsbs", "fsbs", "mvc"):
+        for tag in ("nocrop", "imax", "var", "mvhevc", "4kmax", "4khsbs", "grain", "animation", "vda", "3d", "sbs", "hsbs", "fsbs", "mvc"):
             cleaned = self.remove_tag_cleanly(cleaned, tag)
         return cleaned
 
     # =========================================================
-    # 3D SUBTITLE GENERATOR (RESOLUTION-AWARE FOR 1080p & 4KMAX)
+    # 3D SUBTITLE GENERATOR (RESOLUTION-AWARE FOR 1080p, 4KHSBS & 4KMAX)
     # =========================================================
     @staticmethod
     def convert_srt_to_3d_ass(srt_path, ass_path, width, height, native_aspect=False):
@@ -1816,11 +1842,11 @@ class Cinema3DPipeline:
             return None, is_imax, False, orig_w, orig_h
 
     # =========================================================
-    # NATIVE MV-HEVC -> FULL-SBS (1080p OR 4KMAX 7680x2160)
+    # NATIVE MV-HEVC -> SBS (1080p FULL-SBS, 4K HALF-SBS OR 4KMAX)
     # =========================================================
     def render_mvhevc_to_sbs(
         self, abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-        apply_denoise, final_crf, use_4kmax=False, rpu_nits=48.0, rpu_pq=1787,
+        apply_denoise, final_crf, use_4kmax=False, use_4khsbs=False, rpu_nits=48.0, rpu_pq=1787,
         shader_path_escaped=None, orig_fps=None, size_cap_plan=None
     ):
         left_spec, right_spec, view_label = self.probe_mvhevc_views(abs_input_video)
@@ -1834,18 +1860,30 @@ class Cinema3DPipeline:
         else:
             act_w, act_h, crop_opts_pl, crop_prefix_sdr = orig_w, orig_h, "", ""
 
-        max_eye_w, max_eye_h = (3840, 2160) if use_4kmax else (1920, 1080)
+        is_4k_height = bool(use_4kmax or use_4khsbs)
+        max_eye_w, max_eye_h = (3840, 2160) if is_4k_height else (1920, 1080)
         scale_factor = min(float(max_eye_w) / max(1, act_w), float(max_eye_h) / max(1, act_h))
         if act_w >= max_eye_w or act_h >= max_eye_h:
             scale_factor = min(1.0, scale_factor)
-        target_w = max(4, int(round((act_w * scale_factor) / 4.0)) * 4)
+        full_eye_w = max(4, int(round((act_w * scale_factor) / 4.0)) * 4)
         target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
 
-        pad_x = (max_eye_w - target_w) // 2 if (not is_var_imax and target_h > 0 and (target_w / float(target_h)) < 1.75 and target_w < max_eye_w) else 0
-        eye_pad_post = f",pad={max_eye_w}:{target_h}:{pad_x}:0:color=black" if pad_x > 0 else ""
-        sbs_out_w = (max_eye_w * 2) if pad_x > 0 else (target_w * 2)
+        if use_4khsbs:
+            # 4K Half-SBS: halve width per eye while preserving full 4K vertical resolution (e.g. 1920x2160 -> 3840x2160)
+            target_w = max(4, int(round((full_eye_w / 2.0) / 4.0)) * 4)
+            pad_eye_max_w = max_eye_w // 2
+            needs_pad = (not is_var_imax and target_h > 0 and (full_eye_w / float(target_h)) < 1.75 and target_w < pad_eye_max_w)
+        else:
+            target_w = full_eye_w
+            pad_eye_max_w = max_eye_w
+            needs_pad = (not is_var_imax and target_h > 0 and (target_w / float(target_h)) < 1.75 and target_w < pad_eye_max_w)
+
+        pad_x = ((pad_eye_max_w - target_w) // 2) & ~1 if needs_pad else 0
+        eye_pad_post = f",pad={pad_eye_max_w}:{target_h}:{pad_x}:0:color=black" if pad_x > 0 else ""
+        sbs_out_w = (pad_eye_max_w * 2) if pad_x > 0 else (target_w * 2)
         denoise_post = ",hqdn3d=2:1.5:3:2.25" if apply_denoise else ""
         vk_idx = self.vulkan_gpu_idx or "0"
+        sbs_label = "Half-SBS" if use_4khsbs else "Full-SBS"
 
         if is_hdr:
             if rpu_nits <= 203.0 and shader_path_escaped:
@@ -1865,10 +1903,11 @@ class Cinema3DPipeline:
                     "tonemapping=bt.2390:peak_detect=1:gamut_mode=relative:deband=1:apply_dolbyvision=1"
                 )
 
-            print(f" -> [VULKAN] Rendering dual-eye L/R + hstack -> {sbs_out_w}x{target_h}...")
+            print(f" -> [VULKAN] Rendering dual-eye L/R ({target_w}x{target_h}/eye) + hstack -> {sbs_out_w}x{target_h} {sbs_label}...")
             fc_graph = f"[{left_spec}]{eye_pl}{eye_pad_post}[l];[{right_spec}]{eye_pl}{eye_pad_post}[r];[l][r]hstack=inputs=2{denoise_post},setsar=1[vout]"
             hw_args = ["-init_hw_device", f"vulkan=vk:{vk_idx}", "-filter_hw_device", "vk"]
         else:
+            print(f" -> [MV-HEVC SDR] Rendering dual-eye L/R ({target_w}x{target_h}/eye) + hstack -> {sbs_out_w}x{target_h} {sbs_label}...")
             fc_graph = (
                 f"[{left_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[l];"
                 f"[{right_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[r];"
@@ -1876,8 +1915,8 @@ class Cinema3DPipeline:
             )
             hw_args = []
 
-        nv_preset = "p5" if use_4kmax else "p7"
-        nv_multipass = "qres" if use_4kmax else "fullres"
+        nv_preset = "p5" if is_4k_height else "p7"
+        nv_multipass = "qres" if is_4k_height else "fullres"
         lookahead = "16" if use_4kmax else "32"
         fps_val = 24.0
         if orig_fps:
@@ -1893,7 +1932,7 @@ class Cinema3DPipeline:
         gop_2s = str(max(24, int(round(fps_val * 2.0))))
 
         nvenc_tier_args = ["-tier", "high"] if use_4kmax else ["-tier", "high", "-level", "5.1"]
-        mode_tag = "4KMAX" if use_4kmax else "MV-HEVC"
+        mode_tag = "4KMAX" if use_4kmax else ("4KHSBS" if use_4khsbs else "MV-HEVC")
 
         if size_cap_plan:
             m_k = size_cap_plan["maxrate_kbps"]
@@ -1912,6 +1951,12 @@ class Cinema3DPipeline:
             nvenc_rate_args = [
                 "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
                 "-maxrate", "80000k", "-bufsize", "160000k", "-refs", "4", "-g", gop_2s
+            ]
+        elif use_4khsbs:
+            print(f" -> [4KHSBS] Applying decoder-safe 4K NVENC limits (tier=high, level=5.1, preset={nv_preset}, cq={final_crf}, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
+            nvenc_rate_args = [
+                "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
+                "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s
             ]
         else:
             print(f" -> [MV-HEVC] Applying decoder-safe NVENC limits (tier=high, level=5.1, cq={final_crf}, maxrate=60M, bufsize=120M, refs=4, g={gop_2s})")
@@ -1942,7 +1987,7 @@ class Cinema3DPipeline:
         )
         try:
             subprocess.run(mv_cmd, check=True, stdin=subprocess.DEVNULL)
-            print("[OK] Native MV-HEVC Full-SBS render completed.")
+            print(f"[OK] Native MV-HEVC {sbs_label} render completed.")
             return True
         except subprocess.CalledProcessError:
             print("[ERROR] MV-HEVC rendering failed.")
@@ -1958,10 +2003,14 @@ class Cinema3DPipeline:
     # =========================================================
     def process_single_movie(
         self, abs_input_video, abs_output_file, apply_denoise, prep_crf, final_crf,
-        divergence, depth_model, resolution, apply_crop, is_imax, force_var, force_mvhevc, use_4kmax, batch_size
+        divergence, depth_model, resolution, apply_crop, is_imax, force_var, force_mvhevc,
+        use_4kmax, use_4khsbs, batch_size
     ):
         if self.vulkan_gpu_idx is None:
             self.vulkan_gpu_idx, _ = self.detect_nvidia_vulkan_index()
+
+        if use_4kmax and use_4khsbs:
+            use_4khsbs = False
 
         orig_dur = self.get_video_duration(abs_input_video)
         orig_fps = self.get_video_fps(abs_input_video)
@@ -1971,7 +2020,12 @@ class Cinema3DPipeline:
         if not is_mvhevc_mode and depth_model == "VDA_L" and not self.ensure_vda_model():
             return False
 
-        eff_crf = self.final_crf_4kmax if use_4kmax else final_crf
+        is_4k_eye_input = bool(use_4kmax or use_4khsbs)
+        out_mode_label = (
+            "Dual-4K Full-SBS (4kmax)" if use_4kmax
+            else ("4K Half-SBS (4khsbs)" if use_4khsbs else "1080p Full-SBS")
+        )
+        eff_crf = self.final_crf_4kmax if use_4kmax else (self.final_crf_4khsbs if use_4khsbs else final_crf)
         size_cap_plan = self.compute_size_cap_plan(abs_input_video, orig_dur, use_4kmax)
         if size_cap_plan:
             print(
@@ -1985,12 +2039,14 @@ class Cinema3DPipeline:
 
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
-            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "grain": apply_denoise, "ver": 24
+            "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "4khsbs": use_4khsbs,
+            "grain": apply_denoise, "ver": 25
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
             "cap_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
-            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "ver": 24
+            "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
+            "4khsbs": use_4khsbs, "ver": 25
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -2047,11 +2103,11 @@ class Cinema3DPipeline:
 
         if not resume_3d_rendering:
             print("\n[1/4] Analyzing video stream (resolution, HDR/DoVi, multiview, codec)...")
-            max_eye_w, max_eye_h = (3840, 2160) if use_4kmax else (1920, 1080)
+            max_eye_w, max_eye_h = (3840, 2160) if is_4k_eye_input else (1920, 1080)
 
             if is_mvhevc_mode:
                 orig_w, orig_h = self.get_video_dimensions(abs_input_video)
-                print(f" -> MV-HEVC 3D source detected: {orig_w}x{orig_h} | HDR/DoVi: {is_hdr} | Dual-4K (4kmax): {use_4kmax}")
+                print(f" -> MV-HEVC 3D source detected: {orig_w}x{orig_h} | HDR/DoVi: {is_hdr} | Output: {out_mode_label}")
                 rpu_nits, rpu_pq, mv_shader_esc = 48.0, 1787, None
                 if is_hdr:
                     rpu_nits, rpu_pq = self.get_mvhevc_rpu_nits(abs_input_video, orig_dur)
@@ -2064,11 +2120,11 @@ class Cinema3DPipeline:
                         abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var, probe_shader_escaped=mv_shader_esc
                     )
                 _save_state(is_var_imax)
-                print("\n[2/4] Starting direct MV-HEVC -> Full-SBS GPU conversion (skipping AI depth)...")
+                print(f"\n[2/4] Starting direct MV-HEVC -> {out_mode_label} GPU conversion (skipping AI depth)...")
                 if not self.render_mvhevc_to_sbs(
                     abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
-                    apply_denoise, eff_crf, use_4kmax=use_4kmax, rpu_nits=rpu_nits, rpu_pq=rpu_pq,
-                    shader_path_escaped=mv_shader_esc, orig_fps=orig_fps, size_cap_plan=size_cap_plan
+                    apply_denoise, eff_crf, use_4kmax=use_4kmax, use_4khsbs=use_4khsbs, rpu_nits=rpu_nits,
+                    rpu_pq=rpu_pq, shader_path_escaped=mv_shader_esc, orig_fps=orig_fps, size_cap_plan=size_cap_plan
                 ):
                     return False
             else:
@@ -2076,14 +2132,14 @@ class Cinema3DPipeline:
                     needs_preprocessing, detected_crop, orig_w, orig_h = True, None, max_eye_w, max_eye_h
                 else:
                     orig_w, orig_h = self.get_video_dimensions(abs_input_video)
-                    print(f" -> Source resolution: {orig_w}x{orig_h} | 4K: {is_4k} | HDR/DoVi: {is_hdr} | Dual-4K (4kmax): {use_4kmax}")
+                    print(f" -> Source resolution: {orig_w}x{orig_h} | 4K: {is_4k} | HDR/DoVi: {is_hdr} | Output: {out_mode_label}")
                     detected_crop = None
                     if apply_crop or force_var:
                         detected_crop, is_imax, is_var_imax, orig_w, orig_h = self.detect_smart_crop(
                             abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var
                         )
                     _save_state(is_var_imax)
-                    needs_scale = (is_4k and not use_4kmax) or (use_4kmax and orig_w < 3840 and orig_h < 2160)
+                    needs_scale = (is_4k and not is_4k_eye_input) or (is_4k_eye_input and orig_w < 3840 and orig_h < 2160)
                     needs_preprocessing = needs_scale or is_hdr or needs_recode or apply_denoise or (is_imax and not is_var_imax) or bool(detected_crop)
 
                 if needs_preprocessing:
@@ -2123,10 +2179,10 @@ class Cinema3DPipeline:
                             (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if is_hdr else [])
                             + (["-hwaccel", "cuda"] if not needs_recode else [])
                         )
-                        prep_preset = "p5" if use_4kmax else "p7"
-                        prep_mp = "qres" if use_4kmax else "fullres"
-                        prep_maxrate = "80000k" if use_4kmax else "60000k"
-                        prep_bufsize = "160000k" if use_4kmax else "120000k"
+                        prep_preset = "p5" if is_4k_eye_input else "p7"
+                        prep_mp = "qres" if is_4k_eye_input else "fullres"
+                        prep_maxrate = "80000k" if is_4k_eye_input else "60000k"
+                        prep_bufsize = "160000k" if is_4k_eye_input else "120000k"
                         prep_level_args = ["-tier", "high"] if use_4kmax else ["-tier", "high", "-level", "5.1"]
                         prep_cmd = (
                             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
@@ -2172,9 +2228,9 @@ class Cinema3DPipeline:
                 src_w, src_h = self.get_video_dimensions(source_for_rendering)
                 use_pillarbox_pad = (not is_var_imax and src_h > 0 and (src_w / src_h) < 1.75)
 
-                # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4kmax
+                # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4K modes
                 eff_workers = self.max_workers
-                if use_4kmax:
+                if is_4k_eye_input:
                     if depth_model == "VDA_L":
                         eff_batch = "2" if self.detected_vram_gb >= 22.0 else "1"
                     elif self.detected_vram_gb >= 22.0:
@@ -2186,22 +2242,22 @@ class Cinema3DPipeline:
                 else:
                     eff_batch = batch_size
 
-                iw3_preset = "p5" if use_4kmax else "p7"
+                iw3_preset = "p5" if is_4k_eye_input else "p7"
                 rate_desc = (
                     f"Capped-CQ {eff_crf} <= {size_cap_plan['cap_gb']:g} GB ({size_cap_plan['maxrate_kbps']}k)"
                     if size_cap_plan else f"CQ/CRF {eff_crf}"
                 )
                 print(
-                    f"\n[2/4] Starting iw3 3D rendering ({rate_desc}, Preset {iw3_preset}, "
+                    f"\n[2/4] Starting iw3 3D rendering ({out_mode_label}, {rate_desc}, Preset {iw3_preset}, "
                     f"Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch}, Workers {eff_workers})..."
                 )
 
-                need_runner = bool(is_var_imax or size_cap_plan or use_4kmax)
+                need_runner = bool(is_var_imax or size_cap_plan or is_4k_eye_input)
                 iw3_entry = [self.python_bin, self.temp_iw3_runner] if (need_runner and self.ensure_iw3_runner_script()) else [self.python_bin, "-m", "iw3"]
                 iw3_env = os.environ.copy()
                 iw3_env["IW3_VAR_HOOK"] = "1" if is_var_imax else "0"
                 iw3_env["IW3_NVENC_CQ"] = str(eff_crf)
-                iw3_env["IW3_NVENC_MULTIPASS"] = "qres" if use_4kmax else "fullres"
+                iw3_env["IW3_NVENC_MULTIPASS"] = "qres" if is_4k_eye_input else "fullres"
                 iw3_env["IW3_CAP_LEVEL"] = "" if use_4kmax else "5.1"
 
                 if size_cap_plan:
@@ -2210,6 +2266,9 @@ class Cinema3DPipeline:
                 elif use_4kmax:
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "80000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "160000"
+                elif use_4khsbs:
+                    iw3_env["IW3_CAP_MAXRATE_KBPS"] = "60000"
+                    iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "120000"
                 else:
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "0"
 
@@ -2222,6 +2281,8 @@ class Cinema3DPipeline:
                     "--scene-detect", "--video-codec", "hevc_nvenc", "--pix-fmt", "yuv420p10le",
                     "--preset", iw3_preset, "--crf", eff_crf, "--yes"
                 ]
+                if use_4khsbs:
+                    iw3_command.append("--half-sbs")
                 if use_pillarbox_pad:
                     iw3_command.extend(["--pad-mode", "16:9"])
 
@@ -2233,11 +2294,14 @@ class Cinema3DPipeline:
 
         print("\n[3/4] Preparing 3D subtitles & muxing final MKV...")
         w, h = self.get_video_dimensions(self.temp_silent_3d)
-        d_width, d_height = (w, h) if use_4kmax else (w, h * 2)
+        # Full-SBS 1080p doubles display height for 3FX players; both 4kmax and 4khsbs use native w x h
+        d_width, d_height = (w, h) if (use_4kmax or use_4khsbs) else (w, h * 2)
+        # 4khsbs stretches each 1920-wide half 2x horizontally on playback -> needs ScaleX=50 (native_aspect=False)
         sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height, native_aspect=use_4kmax)
 
         def _build_mux_cmd(drop_input_subs=False):
-            cmd = [self.mkvmerge_bin, "-o", abs_output_file, "--title", clean_movie_title, "--video-tracks", "0", "--stereo-mode", "0:0"]
+            stereo_val = "0:1" if use_4khsbs else "0:0"
+            cmd = [self.mkvmerge_bin, "-o", abs_output_file, "--title", clean_movie_title, "--video-tracks", "0", "--stereo-mode", stereo_val]
             if orig_fps:
                 cmd.extend(["--default-duration", f"0:{orig_fps}p", "--fix-bitstream-timing-information", "0:1"])
             cmd.append(self.temp_silent_3d)
@@ -2271,20 +2335,30 @@ class Cinema3DPipeline:
             print(f"\n[ERROR] mkvmerge execution failed: {e}")
             return False
 
-        if use_4kmax:
-            print(f"\n[4/4] Setting native 4kmax Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
+        if use_4khsbs:
+            print(f"\n[4/4] Setting 4K Half-SBS display geometry ({d_width}x{d_height}) & stereo-mode=1 (SBS left-first)...")
+            mkv_set_cmd = [
+                self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1",
+                "--set", "display-unit=0", "--set", f"display-width={d_width}",
+                "--set", f"display-height={d_height}", "--set", "stereo-mode=1"
+            ]
+            mkv_del_stereo_cmd = None
         else:
-            print(f"\n[4/4] Setting Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
-        mkv_set_cmd = [
-            self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1",
-            "--set", "display-unit=0", "--set", f"display-width={d_width}", "--set", f"display-height={d_height}"
-        ]
-        mkv_del_stereo_cmd = [self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1", "--delete", "stereo-mode"]
+            if use_4kmax:
+                print(f"\n[4/4] Setting native 4kmax Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
+            else:
+                print(f"\n[4/4] Setting Full-SBS display geometry ({d_width}x{d_height}) & stripping stereo-mode flags...")
+            mkv_set_cmd = [
+                self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1",
+                "--set", "display-unit=0", "--set", f"display-width={d_width}", "--set", f"display-height={d_height}"
+            ]
+            mkv_del_stereo_cmd = [self.mkvpropedit_bin, abs_output_file, "--edit", "track:v1", "--delete", "stereo-mode"]
 
         for attempt in range(3):
             try:
                 subprocess.run(mkv_set_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-                subprocess.run(mkv_del_stereo_cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                if mkv_del_stereo_cmd is not None:
+                    subprocess.run(mkv_del_stereo_cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
                 self.clean_temp_files()
                 print(f"[SUCCESS] Output generated: {abs_output_file}")
                 return True
@@ -2344,15 +2418,22 @@ class Cinema3DPipeline:
 
                 use_denoise, use_crop, use_imax, use_var, use_mvhevc = False, True, False, False, False
                 use_4kmax = self.default_4kmax
+                use_4khsbs = False if use_4kmax else self.default_4khsbs
                 prep_crf, use_crf, use_divergence = self.prep_crf, self.final_crf, self.divergence
                 use_model, use_resolution, use_batch = self.depth_model, self.resolution, self.batch_size
 
                 if re.search(r"(?i)(?<![A-Za-z0-9])mvhevc(?![A-Za-z0-9])", base_name):
                     use_mvhevc = True
-                    print("[TAG] 'mvhevc' -> Direct 4K MV-HEVC (Dolby Vision P20) Full-SBS mode")
+                    print("[TAG] 'mvhevc' -> Direct 4K MV-HEVC (Dolby Vision P20) GPU mode")
                     base_name = self.remove_tag_cleanly(base_name, "mvhevc")
+                if re.search(r"(?i)(?<![A-Za-z0-9])4khsbs(?![A-Za-z0-9])", base_name):
+                    use_4khsbs = True
+                    use_4kmax = False
+                    print("[TAG] '4khsbs' -> 4K Half-SBS (3840x2160 / AR glasses & 4K TV) mode enabled")
+                    base_name = self.remove_tag_cleanly(base_name, "4khsbs")
                 if re.search(r"(?i)(?<![A-Za-z0-9])4kmax(?![A-Za-z0-9])", base_name):
                     use_4kmax = True
+                    use_4khsbs = False
                     print("[TAG] '4kmax' -> Dual-4K Full-SBS (7680x2160 / VR & 8K) mode enabled")
                     base_name = self.remove_tag_cleanly(base_name, "4kmax")
                 if re.search(r"(?i)(?<![A-Za-z0-9])nocrop(?![A-Za-z0-9])", base_name):
@@ -2388,7 +2469,8 @@ class Cinema3DPipeline:
 
                 success = self.process_single_movie(
                     input_video_c, output_video_staged, use_denoise, prep_crf, use_crf,
-                    use_divergence, use_model, use_resolution, use_crop, use_imax, use_var, use_mvhevc, use_4kmax, use_batch
+                    use_divergence, use_model, use_resolution, use_crop, use_imax, use_var,
+                    use_mvhevc, use_4kmax, use_4khsbs, use_batch
                 )
 
                 if success and os.path.exists(output_video_staged):
@@ -2478,4 +2560,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()

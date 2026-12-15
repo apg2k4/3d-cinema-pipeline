@@ -20,6 +20,7 @@
     "output_suffix": "3FX",
     "prep_crf": "12",
     "final_crf": "14",
+    "final_crf_4khsbs": "16",
     "final_crf_4kmax": "17",
     "max_size_gb": 0,
     "max_size_gb_short": 0,
@@ -32,16 +33,24 @@
     "max_workers": "4",
     "vda_resolution": "448",
     "vda_batch_size": "2",
+    "default_4khsbs": false,
     "default_4kmax": false
   },
   "subtitles": [
     {
-      "iso_codes": ["en", "eng"],
+      "iso_codes": [
+        "en",
+        "eng"
+      ],
       "mkv_lang": "eng",
       "title": "English Forced"
     },
     {
-      "iso_codes": ["de", "deu", "ger"],
+      "iso_codes": [
+        "de",
+        "deu",
+        "ger"
+      ],
       "mkv_lang": "ger",
       "title": "Deutsch Forced"
     }
