@@ -4,18 +4,19 @@ An automated, GPU-accelerated Windows watch-folder pipeline for generating refer
 
 The pipeline inspects every incoming file and routes it through one of two specialized engines automatically:
 
-1. **2D-to-3D AI Conversion (`iw3`):** Combines Vulkan `libplacebo` HDR10 / Dolby Vision tonemapping + NVENC 10-bit pre-processing with [nunif / iw3](https://github.com/nagadomi/nunif) (`Any_V3_Mono_01` or `VDA_L`, symmetric `row_flow_v3`) and an in-memory PyTorch GPU hook for **Variable Aspect Ratio (VAR / IMAX)** movies.
+1. **2D-to-3D AI Conversion (`iw3`):** Combines Vulkan `libplacebo` HDR10 / Dolby Vision tonemapping + NVENC 10-bit pre-processing with [nunif / iw3](https://github.com/nagadomi/nunif) (`Any_V3_Mono_01` or `VDA_L`, symmetric `row_flow_v3`), an in-memory PyTorch GPU hook for **Variable Aspect Ratio (VAR / IMAX)** movies, and an automatic **Capped-CQ VBR** encoder hook (upgrading `iw3`'s default `constqp` mode to adaptive-quantization VBR).
 2. **Native 4K MV-HEVC Direct Conversion:** Automatically detects stereoscopic Multiview HEVC streams (including **Dolby Vision Profile 20 / `IPT-PQ-C2`** and **48 fps HFR**), reads `source_max_pq` directly from the Dolby Vision RPU, applies a **32-bit linear-light Vulkan exposure shader** (scaling 48/108-nit cinema masters cleanly to 203-nit BT.709 reference with smooth highlight roll-off and `0.00°` hue shift), and renders both native eyes directly to Full-SBS without AI depth estimation.
 
 ---
 
 ## ✨ Key Features
 
-- **Smart-Crop 3.0 & VAR-IMAX Radar:** Scans 24 timestamps across the movie to distinguish constant letterbox (`2.39:1`), classic `4:3` pillarbox (`1.33:1`), variable `16:9 ↔ 2.39:1` IMAX (e.g., *The Dark Knight*, *Interstellar*), and `1.43:1` IMAX-GT containers (automatically centering `16:9` extractions on the true `2.39:1` scope optical axis).
-- **Dynamic Per-Frame VAR GPU Hook:** Neutralizes black-bar depth hallucinations in RAM before `iw3` EMA min-max normalization and stereo warping — preserving 100% 3D depth contrast in `2.39:1` scenes while keeping `16:9` IMAX scenes completely uncut.
-- **Dual-4K `4kmax` Mode (`7680×2160`):** Optional per-file tag (`4kmax`) or global config switch (`default_4kmax`) that outputs full `3840×2160` resolution per eye (`7680` total width) with automatic VRAM batch protection and resolution-scaled 3D subtitles.
-- **Automated 3D Pop-Out Softsubs:** Extracts forced subtitle tracks (`SRT`, `ASS`, MP4 `mov_text`, or Blu-ray `PGS`/`VobSub` via offline Subtitle Edit `nOCR` with timeout watchdog) and builds stereoscopically shifted Full-SBS `.ass` tracks (`ScaleX=50` aspect compensation + subtle 3D pop-out parallax).
-- **2D-Passthrough Projector Headers:** Writes doubled `display-height` metadata, strips residual HEVC 3D/HDR SEI NALUs (`filter_units=remove_types=39|40`) & Matroska `stereo-mode` flags, and removes filename triggers (`3D`, `SBS`, `MVC`) so players like CoreELEC output crisp `3840×2160p` 2D while your projector handles SBS splitting (avoiding legacy 1080p Frame-Packing downshifts).
+- **Smart-Crop 3.0 & VAR-IMAX Radar:** Ignores static container `clap` tags (`-apply_cropping codec`) and scans 24 timestamps across the actual coded frames to distinguish constant letterbox (`2.39:1`), classic `4:3` pillarbox (`1.33:1`), variable `16:9 ↔ 2.39:1` IMAX (e.g., *The Dark Knight*, *Interstellar*), and `1.43:1` IMAX-GT containers (automatically centering `16:9` extractions on the true `2.39:1` scope optical axis).
+- **Dynamic Per-Frame VAR GPU Hook:** Neutralizes black-bar depth hallucinations in VRAM before `iw3` EMA min-max normalization and stereo warping — preserving 100% 3D depth contrast in `2.39:1` scenes while keeping `16:9` IMAX scenes completely uncut.
+- **Dual-4K `4kmax` Mode (`7680×2160`):** Optional per-file tag (`4kmax`) or global config switch (`default_4kmax`) that outputs full `3840×2160` resolution per eye (`7680` total width) with native `1:1` VR square-pixel geometry, `p5` 8K speed optimization, decoder-safe VBV limits (`maxrate 80M`), VRAM-aware batch scaling (12 GB / 16 GB / 24+ GB GPUs), and resolution-aware 3D subtitles.
+- **Single-Pass File Size Cap (True Capped-CQ VBR):** Optional `max_size_gb` and duration-tiered `max_size_gb_short` (e.g., `<= 40 GB` up to 2 hours, `<= 50 GB` over 2 hours). Measures audio/subtitle tracks *before* Step 2 and enforces a strict VBV ceiling with `cq` + `b=0` — bitrates drop naturally on quiet dialogue/credits (no CBR padding) while guaranteeing the final MKV never exceeds your size cap in a **single pass**.
+- **Automated 3D Pop-Out Softsubs (SE 4 & SE 5 `seconv`):** Single-pass `mkvextract` + automatic detection of both **Subtitle Edit 4** (`/convert`) and **Subtitle Edit 5 CLI** (`seconv`) for offline `nOCR` of Blu-ray `PGS`/`VobSub` tracks (with process timeout watchdog), generating stereoscopically shifted Full-SBS `.ass` tracks (`ScaleX=50` for projectors, `ScaleX=100` for `4kmax` VR).
+- **2D-Passthrough Projector Headers:** Writes `3840×2H` display geometry (in standard mode), strips residual HEVC 3D/HDR SEI NALUs (`filter_units=remove_types=39|40`) & Matroska `stereo-mode` flags, and removes filename triggers (`3D`, `SBS`, `MVC`) so players like CoreELEC output crisp `3840×2160p` 2D while your projector handles SBS splitting (avoiding legacy 1080p Frame-Packing downshifts).
 - **Interactive Setup Wizard & Crash-Safe Queue:** Includes `--setup` and `--check` CLI modes, JSON state tracking for instant resume after interruptions, next-movie prefetching, and atomic `.part` background transfers to NAS/storage.
 
 ---
@@ -25,9 +26,9 @@ The pipeline inspects every incoming file and routes it through one of two speci
 ### Hardware Requirements
 - **OS:** Windows 10 / 11 (64-bit)
 - **GPU:** NVIDIA GeForce RTX GPU (RTX 20 / 30 / 40 / 50 series) with up-to-date drivers (Vulkan + 10-bit `hevc_nvenc` support)
-  - *12 GB+ VRAM* recommended for default `batch_size: 4` at depth resolution `518`
+  - *12 GB+ VRAM* recommended for default `batch_size: 4` at depth resolution `518` (24 GB+ GPUs automatically unlock higher batch sizes in `4kmax` mode)
   - *8–10 GB VRAM* supported by setting `batch_size: 2` in `config.json`
-- **Storage:** Fast local NVMe/SSD recommended for `work_dir` and `output_dir` (40–80 GB free scratch space)
+- **Storage:** Fast local NVMe/SSD recommended for `work_dir` and `output_dir` (40–100 GB free scratch space)
 
 ---
 
@@ -48,8 +49,9 @@ The pipeline inspects every incoming file and routes it through one of two speci
 3. **MKVToolNix**
    - Download and install **[MKVToolNix (64-bit Windows installer)](https://mkvtoolnix.download/)** to its default folder (`C:\Program Files\MKVToolNix`).
 
-4. **Subtitle Edit Portable *(Optional — Auto-Downloaded)***
-   - Leave `auto_download_subtitle_edit: true` during setup and the pipeline will automatically download Subtitle Edit Portable (`nOCR` engine included) on first start.
+4. **Subtitle Edit 4 Portable or Subtitle Edit 5 CLI (`seconv`) *(Optional — Auto-Downloaded)***
+   - Leave `auto_download_subtitle_edit: true` during setup and the pipeline will automatically download **Subtitle Edit 4.0.7 Portable** (`nOCR` engine + `Latin.nocr` included) on first start.
+   - *Using Subtitle Edit 5?* SE 5 moved headless CLI conversion out of `SubtitleEdit.exe` into **`seconv.exe`**. Simply place `seconv.exe` (and `Ocr\Latin.nocr`) into your configured `subtitle_edit_dir` (or system `PATH`) and the pipeline will use `seconv` automatically.
 
 ---
 
@@ -62,7 +64,7 @@ git clone https://github.com/apg2k4/3d-cinema-pipeline.git
 cd 3d-cinema-pipeline
 ```
 
-> **PowerShell Tip for Unattended Batch Runs:** Right-click the PowerShell window title bar $\rightarrow$ **Properties** $\rightarrow$ **Options** $\rightarrow$ uncheck **QuickEdit Mode**. Otherwise, accidentally clicking inside the terminal window will pause running FFmpeg/PyTorch jobs until you press `ESC`.
+> **PowerShell Tip for Unattended Batch Runs:** Right-click the PowerShell window title bar → **Properties** → **Options** → uncheck **QuickEdit Mode**. Otherwise, accidentally clicking inside the terminal window will pause running FFmpeg/PyTorch jobs until you press `ESC`.
 
 ---
 
@@ -77,7 +79,7 @@ Run the interactive `--setup` wizard using `nunif`'s embedded `python.exe`:
 The wizard will:
 - Auto-detect your GPU VRAM, FFmpeg, FFprobe, MKVToolNix, and `nunif` paths.
 - Create your 4 pipeline folders (`watch_dir`, `final_dir`, `work_dir`, `output_dir`) — or let you map custom NAS shares (e.g., `\\192.168.1.210\3d\2render`) and local NVMe drives.
-- Let you choose your CRF quality, batch size, default `4kmax` preference, and forced subtitle languages (`eng`, `ger`+`eng`, or custom ISO codes).
+- Let you configure CRF quality (`final_crf` & `final_crf_4kmax`), optional file size caps (`max_size_gb` / `max_size_gb_short`), batch size, default `4kmax` preference, and forced subtitle languages (`eng`, `ger`+`eng`, or custom ISO codes).
 - Write a validated `config.json` file.
 
 *(Alternatively, copy `config.example.json` to `config.json` and edit paths manually.)*
@@ -86,7 +88,7 @@ The wizard will:
 
 ### Step 4: Run the Pre-Flight Check
 
-Verify that FFmpeg (`libplacebo` + `hevc_nvenc`), Vulkan, MKVToolNix, and PyTorch CUDA (`iw3`) are all detected properly:
+Verify that FFmpeg (`libplacebo` + `hevc_nvenc`), Vulkan, MKVToolNix, Subtitle Edit / `seconv`, and PyTorch CUDA (`iw3`) are all detected properly:
 
 ```powershell
 & "C:\AI3D\nunif-windows\python\python.exe" cinema3d_pipeline.py --check
@@ -113,7 +115,7 @@ You can customize how individual movies are processed simply by adding keywords 
 | Tag | Effect |
 | :--- | :--- |
 | *(none)* | **Default:** Smart-Crop 3.0 + VAR-IMAX Radar, `Any_V3_Mono_01` (`Res 518`, `Div 1.5`), 10-bit `CRF 14`, `3840×H` Full-SBS. Native MV-HEVC 3D streams (including 48 fps HFR) are auto-detected! |
-| `4kmax` | **Dual-4K Full-SBS (`7680×H`, `3840×2160` per eye):** Preserves/outputs full 4K resolution per eye with automatic VRAM batch protection and 2× scaled 3D subtitles *(for VR headsets, PC, & 8K TVs)*. |
+| `4kmax` | **Dual-4K Full-SBS (`7680×H`, `3840×2160` per eye):** Outputs full 4K resolution per eye (`1:1` square-pixel VR geometry, `CRF 17`, `p5` 8K preset, `80 Mbps` decoder-safe VBV cap, VRAM-aware batch scaling, and `ScaleX=100` 3D subtitles) *(for VR headsets, PC, & 8K TVs)*. |
 | `var` | **Variable Aspect Ratio (IMAX):** Forces full-frame `16:9` protection and enables the per-frame GPU bar-masking hook in `iw3` (ideal for *The Dark Knight*, *Interstellar*, *Oppenheimer*, *First Man*). |
 | `imax` | **Constant 4:3 / Pillarbox:** Preserves narrow `4:3` / `1.43:1` framing (e.g., *Zack Snyder's Justice League*) — renders bar-free 3D first and applies clean `16:9` pillarbox padding afterward. |
 | `nocrop` | **Disable Auto-Crop:** Keeps the original frame dimensions untouched without black-bar cropping. |
@@ -123,9 +125,9 @@ You can customize how individual movies are processed simply by adding keywords 
 | `grain` | **Heavy Film-Grain Denoise:** Applies gentle post-scale `hqdn3d` denoising for heavily grained 16mm/35mm sources. |
 
 **Example filenames:**
-- `Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.mkv` $\rightarrow$ Auto-cropped `2.39:1` DoVi tonemap + `Any_V3_Mono_01` $\rightarrow$ `Dune.Part.Two.2024.2160p.UHD.BluRay.Remux 3FX.mkv`
-- `The.Dark.Knight.2008.2160p.Remux var vda.mkv` $\rightarrow$ Uncut `16:9 ↔ 2.40:1` VAR masking + temporal `VDA_L` $\rightarrow$ `The.Dark.Knight.2008.2160p.Remux 3FX.mkv`
-- `Avatar.2009.3D.2160p.DV.HFR.MV-HEVC 4kmax.mp4` $\rightarrow$ Direct 48 fps HFR DoVi P20 linear shader @ `7680×2024` Dual-4K $\rightarrow$ `Avatar.2009.2160p.DV.HFR 3FX.mkv`
+- `Dune.Part.Two.2024.2160p.UHD.BluRay.Remux.mkv` → Auto-cropped `2.39:1` DoVi tonemap + `Any_V3_Mono_01` → `Dune.Part.Two.2024.2160p.UHD.BluRay.Remux 3FX.mkv`
+- `The.Dark.Knight.2008.2160p.Remux var vda.mkv` → Uncut `16:9 ↔ 2.40:1` VAR masking + temporal `VDA_L` → `The.Dark.Knight.2008.2160p.Remux 3FX.mkv`
+- `Avatar.2009.3D.2160p.DV.HFR.MV-HEVC 4kmax.mp4` → Direct 48 fps HFR DoVi P20 linear shader @ `7680×2024` Dual-4K → `Avatar.2009.2160p.DV.HFR 3FX.mkv`
 
 ---
 
@@ -134,10 +136,10 @@ You can customize how individual movies are processed simply by adding keywords 
 ```json
 {
   "paths": {
-    "watch_dir": "D:\\3D_Pipeline\\input",
-    "final_dir": "D:\\3D_Pipeline\\finished",
+    "watch_dir": "C:\\3D_Pipeline\\input",
+    "final_dir": "C:\\3D_Pipeline\\output_final",
     "work_dir": "C:\\3D_Pipeline\\work",
-    "output_dir": "D:\\3D_Pipeline\\staging"
+    "output_dir": "C:\\3D_Pipeline\\staging"
   },
   "tools": {
     "python_bin": "C:\\AI3D\\nunif-windows\\python\\python.exe",
@@ -154,6 +156,10 @@ You can customize how individual movies are processed simply by adding keywords 
     "output_suffix": "3FX",
     "prep_crf": "12",
     "final_crf": "14",
+    "final_crf_4kmax": "17",
+    "max_size_gb": 0,
+    "max_size_gb_short": 0,
+    "max_size_short_minutes": 120,
     "divergence": "1.5",
     "animation_divergence": "1.6",
     "depth_model": "Any_V3_Mono_01",
@@ -166,24 +172,29 @@ You can customize how individual movies are processed simply by adding keywords 
   },
   "subtitles": [
     {
-      "iso_codes": ["de", "deu", "ger"],
-      "mkv_lang": "ger",
-      "title": "Deutsch Forced"
-    },
-    {
       "iso_codes": ["en", "eng"],
       "mkv_lang": "eng",
       "title": "English Forced"
+    },
+    {
+      "iso_codes": ["de", "deu", "ger"],
+      "mkv_lang": "ger",
+      "title": "Deutsch Forced"
     }
   ]
 }
 ```
 
+### Optional Single-Pass File Size Cap (`max_size_gb`)
+- Set `"max_size_gb": 0` (default) to disable file size limits and encode purely by target quality (`final_crf` / `final_crf_4kmax`).
+- Set `"max_size_gb": 50` (and optionally `"max_size_gb_short": 40`, `"max_size_short_minutes": 120`) to enforce a strict output size ceiling (e.g., `<= 40 GB` for movies up to 120 min, `<= 50 GB` for movies over 120 min).
+- Audio and subtitle stream sizes are pre-calculated before rendering, and NVENC uses **Capped-CQ VBR (`cq` + `b=0` + `maxrate`)** — simple scenes and end credits still drop to low bitrates naturally without CBR padding, and the movie is never encoded twice.
+
 ---
 
 ## 📽️ Playback Guide (Projectors, CoreELEC & VR)
 
-### 1. CoreELEC / Kodi $\rightarrow$ 4K DLP 3D Projector (Standard `3840×H` Mode)
+### 1. CoreELEC / Kodi → 4K DLP 3D Projector (Standard `3840×H` Mode)
 Standard output files (`3840×H` pixels, `3840×2H` MKV display aspect ratio) are engineered for **4K 2D-passthrough**:
 - **CoreELEC Whitelist:** Enable `3840x2160p` refresh rates (`23.98`, `24`, `50`, `59.94`, `60 Hz`) in Kodi's Whitelist and leave `1920x1080p` unchecked so `3840×1080` SBS files always output as full `3840×2160p`.
 - **Video Range:** Leave Kodi's *"Use limited colour range (16–235)"* **OFF** on Amlogic hardware (YCbCr is already output at hardware video levels). If using a Dolby VS10 build (e.g., `p3i`), set VS10 for SDR to **`SDR`** or **`Off`** (not DV/HDR).
@@ -191,7 +202,7 @@ Standard output files (`3840×H` pixels, `3840×2H` MKV display aspect ratio) ar
 - *Note:* Hardware media boxes (Amlogic S922X-J, Shield TV, etc.) max out at `3840`/`4096` horizontal decoding width — do **not** use `4kmax` (`7680` width) for standalone TV boxes.
 
 ### 2. VR Headsets (Meta Quest 3, Apple Vision Pro, PCVR) & 8K TVs
-- Both standard Full-SBS (`3840×H`) and **`4kmax` Dual-4K Full-SBS (`7680×H`, HEVC Main 10 Level 6.0/6.1)** play natively in VR players such as **4XVR**, **Skybox VR**, **Moon VR**, and **Virtual Desktop / DeoVR** — simply select **Full Side-by-Side (100% / 1:1)** aspect mode if not auto-detected.
+- Both standard Full-SBS (`3840×H`) and **`4kmax` Dual-4K Full-SBS (`7680×H`, `1:1` square pixels, HEVC Main 10 High Tier Level 6.0/6.1, `<= 80 Mbps` VBV)** play natively in VR players such as **4XVR**, **Skybox VR**, **Moon VR**, and **Virtual Desktop / DeoVR** — simply select **Full Side-by-Side (100% / 32:9 / 1:1)** aspect mode if not auto-detected.
 
 ---
 
