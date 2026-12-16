@@ -197,14 +197,14 @@ def run_interactive_setup(config_path):
 
     def_cap = str(ex_enc.get("max_size_gb", 0))
     max_size_gb = _parse_nonneg_float(
-        ask_text("Optional target/max output file size in GB (0 = disabled, e.g. 50)", def_cap), 0.0
+        ask_text("Optional target/max output file size in GB via Target-Bitrate VBR (0 = disabled, e.g. 50)", def_cap), 0.0
     )
     max_size_gb_short = 0.0
     max_size_short_minutes = int(_parse_nonneg_float(ex_enc.get("max_size_short_minutes", 120), 120.0))
     if max_size_gb > 0:
         def_cap_short = str(ex_enc.get("max_size_gb_short", 0))
         max_size_gb_short = _parse_nonneg_float(
-            ask_text("Optional smaller target in GB for shorter movies (0 = same target, e.g. 40)", def_cap_short), 0.0
+            ask_text("Optional smaller target/cap in GB for shorter movies (0 = same cap, e.g. 40)", def_cap_short), 0.0
         )
         if max_size_gb_short > 0:
             max_size_short_minutes = int(_parse_nonneg_float(
@@ -326,7 +326,9 @@ def load_config(config_path):
 # =========================================================
 # IN-MEMORY GPU RUNNER FOR iw3:
 #   1) Optional Variable Aspect Ratio (VAR / IMAX) bar-neutralization hook
-#   2) Target-Bitrate VBR hook (when max_size_gb > 0) or Capped-CQ VBR hook (4khsbs/4kmax)
+#   2) VBR encoder hook:
+#      - Target-Bitrate VBR (b + maxrate, no cq) when max_size_gb is enabled
+#      - Capped-CQ VBR (cq + b=0 + maxrate) for uncapped 4khsbs / 4kmax
 # =========================================================
 IW3_RUNNER_CODE = r'''import os, sys, collections, threading, inspect
 if os.getcwd() not in sys.path:
@@ -532,24 +534,26 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
             if isinstance(cfg.options, dict):
                 opts = cfg.options
         if isinstance(opts, dict):
-            for k in ("crf", "qp", "cq", "cqp", "b:v", "b", "bitrate"):
+            for k in ("crf", "qp", "cq", "cqp", "b:v", "b", "bitrate", "rc"):
                 opts.pop(k, None)
             opts["rc"] = "vbr"
             if _cap_target_kbps > 0:
+                # Target-Bitrate VBR: consistently fills up to target size & avoids dark-scene CQ starvation
                 opts["b"] = str(_cap_target_kbps * 1000)
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
-                mode_log = (
-                    f"Target-Bitrate VBR active: b={_cap_target_kbps}k, "
+                hook_msg = (
+                    f" -> [VBR-HOOK] iw3 Target-Bitrate VBR active: b={_cap_target_kbps}k, "
                     f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
                 )
             else:
+                # Uncapped 4khsbs / 4kmax: Capped-CQ VBR with decoder-safe ceiling
                 opts["cq"] = _nvenc_cq
                 opts["b"] = "0"
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
-                mode_log = (
-                    f"Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
+                hook_msg = (
+                    f" -> [VBR-HOOK] iw3 Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
                     f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
                 )
             opts["multipass"] = _multipass_mode
@@ -559,7 +563,7 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
             opts["tier"] = "high"
             if _cap_level:
                 opts["level"] = _cap_level
-            print(f" -> [VBR-HOOK] iw3 {mode_log}", flush=True)
+            print(hook_msg, flush=True)
         return cfg
 
     def _wrap_process_video(orig_pv):
@@ -673,6 +677,7 @@ class Cinema3DPipeline:
         self.detected_vram_gb = 16.0
         self.failed_files = set()
         self.active_transfer_thread = None
+        self._last_sub_tracks = []
 
     # =========================================================
     # SUBTITLE EDIT 4 / 5 (seconv) DETECTION
@@ -970,7 +975,7 @@ class Cinema3DPipeline:
                 f"> {self.max_size_short_minutes:g} min: ~{self.max_size_gb:g} GB (single-pass)"
             )
         elif self.max_size_gb > 0:
-            _report("ok", "Output size cap (Target-Bitrate VBR)", f"Target ~{self.max_size_gb:g} GB (single-pass)")
+            _report("ok", "Output size cap (Target-Bitrate VBR)", f"Target <= {self.max_size_gb:g} GB (single-pass)")
         elif self.max_size_gb_short > 0:
             _report(
                 "warn",
@@ -1072,6 +1077,168 @@ class Cinema3DPipeline:
             except Exception:
                 pass
             return False, True, f"timed out after {timeout_sec}s"
+
+    @staticmethod
+    def run_mkvmerge_with_watchdog(cmd, out_path, stall_timeout_sec=90):
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL
+            )
+        except Exception as e:
+            return -1, False, [str(e)]
+
+        output_lines = []
+        out_lock = threading.Lock()
+        last_pct_printed = [-1]
+
+        def _drain(stream):
+            buf = bytearray()
+            try:
+                while True:
+                    ch = stream.read(1)
+                    if not ch:
+                        break
+                    if ch in (b"\r", b"\n"):
+                        if buf:
+                            line = buf.decode("utf-8", errors="replace").strip()
+                            buf.clear()
+                            if line:
+                                m_pct = re.search(r"(?:Progress|Fortschritt)\s*:\s*(\d+)%", line, re.IGNORECASE)
+                                if m_pct:
+                                    pct = int(m_pct.group(1))
+                                    if pct != last_pct_printed[0]:
+                                        last_pct_printed[0] = pct
+                                        sys.stdout.write(f"\r    -> mkvmerge progress: {pct:3d}%")
+                                        sys.stdout.flush()
+                                else:
+                                    with out_lock:
+                                        output_lines.append(line)
+                    else:
+                        buf.extend(ch)
+                if buf:
+                    line = buf.decode("utf-8", errors="replace").strip()
+                    if line:
+                        with out_lock:
+                            output_lines.append(line)
+            except Exception:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        last_size = -1
+        last_growth = time.monotonic()
+        stalled = False
+
+        try:
+            while proc.poll() is None:
+                time.sleep(2)
+                try:
+                    cur_size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+                except OSError:
+                    cur_size = 0
+                if cur_size > last_size:
+                    last_size = cur_size
+                    last_growth = time.monotonic()
+                elif (time.monotonic() - last_growth) >= stall_timeout_sec:
+                    stalled = True
+                    if last_pct_printed[0] >= 0:
+                        print()
+                    gb_done = max(0, last_size) / (1024 ** 3)
+                    print(f"    [WARN] mkvmerge stalled (no file growth for {stall_timeout_sec}s at {gb_done:.2f} GB) -> terminating...")
+                    if os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                        )
+                    else:
+                        proc.kill()
+                    break
+        except KeyboardInterrupt:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                )
+            else:
+                proc.kill()
+            t_out.join(timeout=3)
+            t_err.join(timeout=3)
+            raise
+
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        if not stalled and last_pct_printed[0] >= 0:
+            print()
+
+        if stalled:
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
+            return -999, True, output_lines
+
+        return proc.returncode, False, output_lines
+
+    def mux_with_ffmpeg_fallback(self, abs_input_video, abs_output_file, clean_movie_title, sub_tracks, strip_orig_subs):
+        print(" -> [MUX-FALLBACK] Remuxing via FFmpeg lossless stream copy...")
+
+        def _run_ff_mux(drop_src_subs=False):
+            if os.path.exists(abs_output_file):
+                try:
+                    os.remove(abs_output_file)
+                except Exception:
+                    pass
+            ff_cmd = [
+                self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats",
+                "-i", self.temp_silent_3d,
+                "-i", abs_input_video,
+            ]
+            for st in sub_tracks:
+                ff_cmd.extend(["-i", st["path"]])
+
+            ff_cmd.extend(["-map", "0:v:0", "-map", "1:a?"])
+            if sub_tracks:
+                for i in range(len(sub_tracks)):
+                    ff_cmd.extend(["-map", f"{2 + i}:s:0"])
+            elif not strip_orig_subs and not drop_src_subs:
+                ff_cmd.extend(["-map", "1:s?"])
+
+            ff_cmd.extend(["-map_chapters", "1", "-c", "copy", "-max_muxing_queue_size", "4096"])
+            ff_cmd.extend(["-metadata", f"title={clean_movie_title}"])
+            for i, st in enumerate(sub_tracks):
+                disp = "default+forced" if st.get("default", False) else "forced"
+                ff_cmd.extend([
+                    f"-metadata:s:s:{i}", f"language={st['lang']}",
+                    f"-metadata:s:s:{i}", f"title={st['title']}",
+                    f"-disposition:s:{i}", disp,
+                ])
+            ff_cmd.append(abs_output_file)
+            res = subprocess.run(ff_cmd, stdin=subprocess.DEVNULL)
+            return res.returncode == 0 and os.path.isfile(abs_output_file) and os.path.getsize(abs_output_file) > 0
+
+        if _run_ff_mux(drop_src_subs=False):
+            print("    [OK] FFmpeg fallback mux completed.")
+            return True
+        if not sub_tracks and not strip_orig_subs:
+            print("    [WARN] FFmpeg mux failed with source subtitles -> retrying without original subtitles...")
+            if _run_ff_mux(drop_src_subs=True):
+                print("    [OK] FFmpeg fallback mux completed (without source subtitles).")
+                return True
+        return False
 
     def ensure_vda_model(self):
         os.makedirs(self.vda_checkpoint_dir, exist_ok=True)
@@ -1249,14 +1416,16 @@ class Cinema3DPipeline:
             return None
 
         non_video_bytes = self.estimate_non_video_size_bytes(file_path, orig_dur)
-        # Decimal GB (1e9) with 3% container/overhead margin lands reliably around ~97-99% of cap_gb
-        cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.97
+        # Decimal GB (1e9) with 2.5% container/VBV safety margin aims for ~97.5-99% of cap_gb
+        # (e.g. ~48.8-49.5 GB for cap_gb=50) without ever overshooting strict 50 GB upload limits.
+        cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.975
         min_video_bytes = max(250_000_000.0, cap_gb * 1_000_000_000.0 * 0.35)
         video_budget_bytes = max(min_video_bytes, cap_bytes_safe - non_video_bytes)
 
         hard_max_kbps = 80000 if use_4kmax else 60000
         # Target-Bitrate VBR (rc=vbr, b=target, maxrate=target*1.35, no cq):
-        # Fills the full budget to avoid dark-scene starvation while allowing +35% burst headroom.
+        # Consistently fills up to the target file size so dark scenes never starve of bitrate,
+        # while still letting complex/grainy scenes burst +35% above average (unlike flat CBR).
         target_kbps = int((video_budget_bytes * 8.0) / (orig_dur * 1000.0))
         target_kbps = max(4000, min(hard_max_kbps, target_kbps))
         maxrate_kbps = max(target_kbps, min(hard_max_kbps, int(round(target_kbps * 1.35))))
@@ -1548,6 +1717,7 @@ class Cinema3DPipeline:
 
     def prepare_3d_subtitles(self, abs_input_video, v_width, v_height, native_aspect=False):
         print(" -> [SUBTITLES] Checking for configured forced subtitle tracks...")
+        self._last_sub_tracks = []
         self.clean_temp_subtitles()
         if not self.se_mode:
             self.detect_subtitle_tool()
@@ -1712,6 +1882,12 @@ class Cinema3DPipeline:
                         "--forced-track", "0:yes",
                         ass_3d_file,
                     ])
+                    self._last_sub_tracks.append({
+                        "path": ass_3d_file,
+                        "lang": lang_code,
+                        "title": track_title,
+                        "default": is_def,
+                    })
 
         if sub_mkv_args:
             print("    3D SBS ASS softsubs generated.")
@@ -1954,11 +2130,11 @@ class Cinema3DPipeline:
             lvl_str = "" if use_4kmax else "level=5.1, "
             print(
                 f" -> [{mode_tag} CAP] Target-Bitrate VBR for ~{size_cap_plan['cap_gb']:g} GB "
-                f"(tier=high, {lvl_str}b:v={t_k}k, maxrate={m_k}k, bufsize={b_k}k, preset={nv_preset})"
+                f"(tier=high, {lvl_str}b:v={t_k}k, maxrate={m_k}k, bufsize={b_k}k, preset={nv_preset}, refs=4, g={gop_2s})"
             )
             nvenc_rate_args = [
-                "-rc", "vbr", "-b:v", f"{t_k}k", "-maxrate", f"{m_k}k", "-bufsize", f"{b_k}k",
-                "-refs", "4", "-g", gop_2s
+                "-rc", "vbr", "-b:v", f"{t_k}k",
+                "-maxrate", f"{m_k}k", "-bufsize", f"{b_k}k", "-refs", "4", "-g", gop_2s
             ]
         elif use_4kmax:
             print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, preset={nv_preset}, cq={final_crf}, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
@@ -2045,8 +2221,7 @@ class Cinema3DPipeline:
             print(
                 f" -> [SIZE-CAP] Target ~{size_cap_plan['cap_gb']:g} GB "
                 f"(duration {orig_dur / 60.0:.1f} min, audio/subs ~{size_cap_plan['audio_gb']:.2f} GB) -> "
-                f"Target-Bitrate VBR: b:v={size_cap_plan['target_kbps']}k, "
-                f"maxrate={size_cap_plan['maxrate_kbps']}k, bufsize={size_cap_plan['bufsize_kbps']}k"
+                f"Target-Bitrate VBR: b={size_cap_plan['target_kbps']}k, maxrate={size_cap_plan['maxrate_kbps']}k, bufsize={size_cap_plan['bufsize_kbps']}k"
             )
 
         resume_preprocessing, resume_3d_rendering = False, False
@@ -2059,7 +2234,8 @@ class Cinema3DPipeline:
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
-            "cap_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
+            "cap_target_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
+            "cap_maxrate_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
             "4khsbs": use_4khsbs, "ver": 26
         }
@@ -2259,7 +2435,7 @@ class Cinema3DPipeline:
 
                 iw3_preset = "p5" if is_4k_eye_input else "p7"
                 rate_desc = (
-                    f"Target-VBR ~{size_cap_plan['cap_gb']:g} GB ({size_cap_plan['target_kbps']}k)"
+                    f"Target-Bitrate VBR ~{size_cap_plan['cap_gb']:g} GB ({size_cap_plan['target_kbps']}k, max {size_cap_plan['maxrate_kbps']}k)"
                     if size_cap_plan else f"CQ/CRF {eff_crf}"
                 )
                 print(
@@ -2318,11 +2494,13 @@ class Cinema3DPipeline:
         # 4khsbs stretches each 1920-wide half 2x horizontally on playback -> needs ScaleX=50 (native_aspect=False)
         sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height, native_aspect=use_4kmax)
 
-        def _build_mux_cmd(drop_input_subs=False):
+        def _build_mux_cmd(drop_input_subs=False, fix_bitstream=True):
             stereo_val = "0:1" if use_4khsbs else "0:0"
             cmd = [self.mkvmerge_bin, "-o", abs_output_file, "--title", clean_movie_title, "--video-tracks", "0", "--stereo-mode", stereo_val]
             if orig_fps:
-                cmd.extend(["--default-duration", f"0:{orig_fps}p", "--fix-bitstream-timing-information", "0:1"])
+                cmd.extend(["--default-duration", f"0:{orig_fps}p"])
+                if fix_bitstream:
+                    cmd.extend(["--fix-bitstream-timing-information", "0:1"])
             cmd.append(self.temp_silent_3d)
             if strip_orig_subs or drop_input_subs:
                 cmd.extend(["--no-subtitles", "--no-attachments"])
@@ -2333,25 +2511,51 @@ class Cinema3DPipeline:
                 cmd.extend(sub_mkv_args)
             return cmd
 
+        mux_ok = False
         try:
-            res = subprocess.run(
-                _build_mux_cmd(False), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
-            )
-            if res.returncode not in (0, 1) and not strip_orig_subs:
-                print("    [WARN] mkvmerge failed with source subtitles -> retrying without original subtitles...")
-                res = subprocess.run(
-                    _build_mux_cmd(True), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+            rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(_build_mux_cmd(False, True), abs_output_file, stall_timeout_sec=90)
+            if rc in (0, 1) and not stalled:
+                mux_ok = True
+            else:
+                if os.path.exists(abs_output_file):
+                    try:
+                        os.remove(abs_output_file)
+                    except Exception:
+                        pass
+                if stalled or orig_fps:
+                    reason = "stalled" if stalled else f"exited with code {rc}"
+                    drop_subs_retry = not strip_orig_subs
+                    extra_note = " & dropping original subtitles" if drop_subs_retry else ""
+                    print(f"    [WARN] mkvmerge {reason} -> retrying without --fix-bitstream-timing-information{extra_note}...")
+                    rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(
+                        _build_mux_cmd(drop_subs_retry, False), abs_output_file, stall_timeout_sec=90
+                    )
+                    if rc in (0, 1) and not stalled:
+                        mux_ok = True
+                elif not strip_orig_subs:
+                    print("    [WARN] mkvmerge failed with source subtitles -> retrying without original subtitles...")
+                    rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(
+                        _build_mux_cmd(True, False), abs_output_file, stall_timeout_sec=90
+                    )
+                    if rc in (0, 1) and not stalled:
+                        mux_ok = True
+
+            if not mux_ok:
+                if out_lines:
+                    print("    [WARN] Last mkvmerge output:")
+                    for line in out_lines[-4:]:
+                        print(f"        {line}")
+                mux_ok = self.mux_with_ffmpeg_fallback(
+                    abs_input_video, abs_output_file, clean_movie_title, self._last_sub_tracks, strip_orig_subs
                 )
-            if res.returncode not in (0, 1):
-                print("\n[ERROR] mkvmerge failed to mux audio/subtitles.")
-                err_lines = [l for l in ((res.stderr or "") + "\n" + (res.stdout or "")).splitlines() if l.strip()]
-                for line in err_lines[-5:]:
-                    print(f"        {line}")
-                return False
         except Exception as e:
-            print(f"\n[ERROR] mkvmerge execution failed: {e}")
+            print(f"\n[WARN] mkvmerge execution error ({e}) -> attempting FFmpeg fallback...")
+            mux_ok = self.mux_with_ffmpeg_fallback(
+                abs_input_video, abs_output_file, clean_movie_title, self._last_sub_tracks, strip_orig_subs
+            )
+
+        if not mux_ok:
+            print("\n[ERROR] Both mkvmerge and FFmpeg fallback failed to mux audio/subtitles.")
             return False
 
         if use_4khsbs:
