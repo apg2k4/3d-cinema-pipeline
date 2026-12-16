@@ -7,7 +7,7 @@ An automated, GPU-accelerated Windows watch-folder pipeline for generating refer
 
 The pipeline inspects every incoming file and routes it through one of two specialized engines automatically:
 
-1. **2D-to-3D AI Conversion (`iw3`):** Combines Vulkan `libplacebo` HDR10 / Dolby Vision tonemapping + NVENC 10-bit pre-processing with [nunif / iw3](https://github.com/nagadomi/nunif) (`Any_V3_Mono_01` or `VDA_L`, symmetric `row_flow_v3`), an in-memory PyTorch GPU hook for **Variable Aspect Ratio (VAR / IMAX)** movies, and an automatic **Capped-CQ VBR** encoder hook (upgrading `iw3`'s default `constqp` mode to adaptive-quantization VBR).
+1. **2D-to-3D AI Conversion (`iw3`):** Combines Vulkan `libplacebo` HDR10 / Dolby Vision tonemapping + NVENC 10-bit pre-processing with [nunif / iw3](https://github.com/nagadomi/nunif) (`Any_V3_Mono_01` or `VDA_L`, symmetric `row_flow_v3`), an in-memory PyTorch GPU hook for **Variable Aspect Ratio (VAR / IMAX)** movies, and an automatic **VBR encoder hook** (Target-Bitrate VBR when `max_size_gb > 0`, or Capped-CQ VBR for `4khsbs`/`4kmax`).
 2. **Native 4K MV-HEVC Direct Conversion:** Automatically detects stereoscopic Multiview HEVC streams (including **Dolby Vision Profile 20 / `IPT-PQ-C2`** and **48 fps HFR**), reads `source_max_pq` directly from the Dolby Vision RPU, applies a **32-bit linear-light Vulkan exposure shader** (scaling 48/108-nit cinema masters cleanly to 203-nit BT.709 reference with smooth highlight roll-off and `0.00°` hue shift), and renders both native eyes directly to Full-SBS or Half-SBS without AI depth estimation.
 
 ---
@@ -18,7 +18,7 @@ The pipeline inspects every incoming file and routes it through one of two speci
 - **Dynamic Per-Frame VAR GPU Hook:** Neutralizes black-bar depth hallucinations in VRAM before `iw3` EMA min-max normalization and stereo warping — preserving 100% 3D depth contrast in `2.39:1` scenes while keeping `16:9` IMAX scenes completely uncut.
 - **4K Half-SBS `4khsbs` Mode (`3840×2160`):** Optional per-file tag (`4khsbs`) or global config switch (`default_4khsbs`) tailored for **AR glasses & 4K 3D TVs**. Preserves full 4K vertical resolution (`1920×2160` per eye for 16:9, `1920×1608` for Scope) for crisp vertical supersampling and full vertical 4:2:0 chroma on 1080p-per-eye AR panels — while staying 100% compatible with standard **HEVC Main 10@L5.1@High** (`maxrate 60M`, `p5`/`qres`, `stereo-mode=1`) and avoiding the 8K-wide overhead of `4kmax`.
 - **Dual-4K `4kmax` Mode (`7680×2160`):** Optional per-file tag (`4kmax`) or global config switch (`default_4kmax`) that outputs full `3840×2160` resolution per eye (`7680` total width) with native `1:1` VR square-pixel geometry, `p5` 8K speed optimization, decoder-safe VBV limits (`maxrate 80M`), VRAM-aware batch scaling (12 GB / 16 GB / 24+ GB GPUs), and resolution-aware 3D subtitles.
-- **Single-Pass File Size Cap (True Capped-CQ VBR):** Optional `max_size_gb` and duration-tiered `max_size_gb_short` (e.g., `<= 40 GB` up to 2 hours, `<= 50 GB` over 2 hours). Measures audio/subtitle tracks *before* Step 2 and enforces a strict VBV ceiling with `cq` + `b=0` — bitrates drop naturally on quiet dialogue/credits (no CBR padding) while guaranteeing the final MKV never exceeds your size cap in a **single pass**.
+- **Single-Pass File Size Target (Target-Bitrate VBR):** Optional `max_size_gb` and duration-tiered `max_size_gb_short` (e.g., `~40 GB` up to 2 hours, `~50 GB` over 2 hours). Measures audio/subtitle tracks *before* Step 2 and encodes in **Target-Bitrate VBR** (`-rc vbr -b:v TARGET -maxrate TARGET*1.35`, without `-cq`) — reliably filling to ~97–99% of your target size in a **single pass** with well-fed dark scenes (no shadow starvation/banding) and +35% burst headroom for complex action scenes. Leaving `max_size_gb: 0` keeps pure quality-based CRF encoding untouched.
 - **Automated 3D Pop-Out Softsubs (SE 4 & SE 5 `seconv`):** Single-pass `mkvextract` + automatic detection of both **Subtitle Edit 4** (`/convert`) and **Subtitle Edit 5 CLI** (`seconv`) for offline `nOCR` of Blu-ray `PGS`/`VobSub` tracks (with process timeout watchdog), generating stereoscopically shifted `.ass` tracks (`ScaleX=50` for projectors & `4khsbs`, `ScaleX=100` for `4kmax` VR).
 - **Display-Matched MKV Headers:** Strips residual HEVC 3D/HDR SEI NALUs (`filter_units=remove_types=39|40`), writes `3840×2H` display geometry & strips `stereo-mode` for 2D-passthrough projectors (standard mode), writes native `w×h` & `stereo-mode=1` for `4khsbs` AR glasses/4K TVs, and removes filename triggers (`3D`, `SBS`, `HSBS`, `MVC`).
 - **Interactive Setup Wizard & Crash-Safe Queue:** Includes `--setup` and `--check` CLI modes, JSON state tracking for instant resume after interruptions, next-movie prefetching, and atomic `.part` background transfers to NAS/storage.
@@ -83,7 +83,7 @@ Run the interactive `--setup` wizard using `nunif`'s embedded `python.exe`:
 The wizard will:
 - Auto-detect your GPU VRAM, FFmpeg, FFprobe, MKVToolNix, and `nunif` paths.
 - Create your 4 pipeline folders (`watch_dir`, `final_dir`, `work_dir`, `output_dir`) — or let you map custom NAS shares (e.g., `\\192.168.1.210\3d\2render`) and local NVMe drives.
-- Let you configure CRF quality (`final_crf`, `final_crf_4khsbs`, `final_crf_4kmax`), optional file size caps (`max_size_gb` / `max_size_gb_short`), batch size, your default 3D output format (`1080p Full-SBS`, `4khsbs`, or `4kmax`), and forced subtitle languages (`eng`, `ger`+`eng`, or custom ISO codes).
+- Let you configure CRF quality (`final_crf`, `final_crf_4khsbs`, `final_crf_4kmax`), optional file size targets (`max_size_gb` / `max_size_gb_short`), batch size, your default 3D output format (`1080p Full-SBS`, `4khsbs`, or `4kmax`), and forced subtitle languages (`eng`, `ger`+`eng`, or custom ISO codes).
 - Write a validated `config.json` file.
 
 *(Alternatively, copy `config.example.json` to `config.json` and edit paths manually.)*
@@ -193,10 +193,10 @@ You can customize how individual movies are processed simply by adding keywords 
 }
 ```
 
-### Optional Single-Pass File Size Cap (`max_size_gb`)
-- Set `"max_size_gb": 0` (default) to disable file size limits and encode purely by target quality (`final_crf` / `final_crf_4khsbs` / `final_crf_4kmax`).
-- Set `"max_size_gb": 50` (and optionally `"max_size_gb_short": 40`, `"max_size_short_minutes": 120`) to enforce a strict output size ceiling (e.g., `<= 40 GB` for movies up to 120 min, `<= 50 GB` for movies over 120 min).
-- Audio and subtitle stream sizes are pre-calculated before rendering, and NVENC uses **Capped-CQ VBR (`cq` + `b=0` + `maxrate`)** — simple scenes and end credits still drop to low bitrates naturally without CBR padding, and the movie is never encoded twice.
+### Optional Single-Pass File Size Target (`max_size_gb`)
+- Set `"max_size_gb": 0` (default) to disable file size targets and encode purely by target quality (`final_crf` / `final_crf_4khsbs` / `final_crf_4kmax`).
+- Set `"max_size_gb": 50` (and optionally `"max_size_gb_short": 40`, `"max_size_short_minutes": 120`) to target a specific output file size (e.g., `~40 GB` for movies up to 120 min, `~50 GB` for movies over 120 min).
+- Audio and subtitle stream sizes are pre-calculated before rendering, and NVENC switches to **Target-Bitrate VBR (`-rc vbr -b:v TARGET -maxrate TARGET*1.35`, without `-cq`)** — reliably filling to ~97–99% of the target size in a single pass so dark scenes never starve of bitrate while still allowing +35% VBR peak headroom on complex scenes.
 
 ---
 
