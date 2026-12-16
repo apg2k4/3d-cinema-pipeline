@@ -197,14 +197,14 @@ def run_interactive_setup(config_path):
 
     def_cap = str(ex_enc.get("max_size_gb", 0))
     max_size_gb = _parse_nonneg_float(
-        ask_text("Optional max output file size cap in GB (0 = disabled, e.g. 50)", def_cap), 0.0
+        ask_text("Optional target/max output file size in GB (0 = disabled, e.g. 50)", def_cap), 0.0
     )
     max_size_gb_short = 0.0
     max_size_short_minutes = int(_parse_nonneg_float(ex_enc.get("max_size_short_minutes", 120), 120.0))
     if max_size_gb > 0:
         def_cap_short = str(ex_enc.get("max_size_gb_short", 0))
         max_size_gb_short = _parse_nonneg_float(
-            ask_text("Optional smaller cap in GB for shorter movies (0 = same cap, e.g. 40)", def_cap_short), 0.0
+            ask_text("Optional smaller target in GB for shorter movies (0 = same target, e.g. 40)", def_cap_short), 0.0
         )
         if max_size_gb_short > 0:
             max_size_short_minutes = int(_parse_nonneg_float(
@@ -326,7 +326,7 @@ def load_config(config_path):
 # =========================================================
 # IN-MEMORY GPU RUNNER FOR iw3:
 #   1) Optional Variable Aspect Ratio (VAR / IMAX) bar-neutralization hook
-#   2) True Capped-CQ VBR hook (replaces constqp, enforces maxrate ceiling)
+#   2) Target-Bitrate VBR hook (when max_size_gb > 0) or Capped-CQ VBR hook (4khsbs/4kmax)
 # =========================================================
 IW3_RUNNER_CODE = r'''import os, sys, collections, threading, inspect
 if os.getcwd() not in sys.path:
@@ -513,9 +513,11 @@ if os.environ.get("IW3_VAR_HOOK", "0") == "1":
             return (le, re_) + res[2:]
         iw3_utils.apply_divergence = _hooked_ad
 
+_cap_target_kbps = int(os.environ.get("IW3_CAP_TARGET_KBPS", "0") or "0")
 _cap_maxrate_kbps = int(os.environ.get("IW3_CAP_MAXRATE_KBPS", "0") or "0")
-if _cap_maxrate_kbps > 0:
-    _cap_bufsize_kbps = int(os.environ.get("IW3_CAP_BUFSIZE_KBPS", str(_cap_maxrate_kbps * 2)) or str(_cap_maxrate_kbps * 2))
+if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
+    _eff_maxrate_kbps = _cap_maxrate_kbps if _cap_maxrate_kbps > 0 else _cap_target_kbps
+    _cap_bufsize_kbps = int(os.environ.get("IW3_CAP_BUFSIZE_KBPS", str(_eff_maxrate_kbps * 2)) or str(_eff_maxrate_kbps * 2))
     _nvenc_cq = os.environ.get("IW3_NVENC_CQ", "17").strip() or "17"
     _cap_level = os.environ.get("IW3_CAP_LEVEL", "").strip()
     _multipass_mode = os.environ.get("IW3_NVENC_MULTIPASS", "fullres").strip() or "fullres"
@@ -533,10 +535,23 @@ if _cap_maxrate_kbps > 0:
             for k in ("crf", "qp", "cq", "cqp", "b:v", "b", "bitrate"):
                 opts.pop(k, None)
             opts["rc"] = "vbr"
-            opts["cq"] = _nvenc_cq
-            opts["b"] = "0"
-            opts["maxrate"] = str(_cap_maxrate_kbps * 1000)
-            opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
+            if _cap_target_kbps > 0:
+                opts["b"] = str(_cap_target_kbps * 1000)
+                opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
+                opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
+                mode_log = (
+                    f"Target-Bitrate VBR active: b={_cap_target_kbps}k, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
+                )
+            else:
+                opts["cq"] = _nvenc_cq
+                opts["b"] = "0"
+                opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
+                opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
+                mode_log = (
+                    f"Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
+                )
             opts["multipass"] = _multipass_mode
             opts["spatial-aq"] = "1"
             opts["temporal-aq"] = "1"
@@ -544,11 +559,7 @@ if _cap_maxrate_kbps > 0:
             opts["tier"] = "high"
             if _cap_level:
                 opts["level"] = _cap_level
-            print(
-                f" -> [VBR-HOOK] iw3 Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
-                f"maxrate={_cap_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k",
-                flush=True
-            )
+            print(f" -> [VBR-HOOK] iw3 {mode_log}", flush=True)
         return cfg
 
     def _wrap_process_video(orig_pv):
@@ -954,17 +965,17 @@ class Cinema3DPipeline:
         if self.max_size_gb > 0 and self.max_size_gb_short > 0:
             _report(
                 "ok",
-                "Output size cap (Capped-CQ VBR)",
-                f"<= {self.max_size_short_minutes:g} min: {self.max_size_gb_short:g} GB | "
-                f"> {self.max_size_short_minutes:g} min: {self.max_size_gb:g} GB (single-pass)"
+                "Output size cap (Target-Bitrate VBR)",
+                f"<= {self.max_size_short_minutes:g} min: ~{self.max_size_gb_short:g} GB | "
+                f"> {self.max_size_short_minutes:g} min: ~{self.max_size_gb:g} GB (single-pass)"
             )
         elif self.max_size_gb > 0:
-            _report("ok", "Output size cap (Capped-CQ VBR)", f"Max {self.max_size_gb:g} GB (single-pass)")
+            _report("ok", "Output size cap (Target-Bitrate VBR)", f"Target ~{self.max_size_gb:g} GB (single-pass)")
         elif self.max_size_gb_short > 0:
             _report(
                 "warn",
-                "Output size cap (Capped-CQ VBR)",
-                f"<= {self.max_size_short_minutes:g} min: {self.max_size_gb_short:g} GB | > {self.max_size_short_minutes:g} min: unlimited"
+                "Output size cap (Target-Bitrate VBR)",
+                f"<= {self.max_size_short_minutes:g} min: ~{self.max_size_gb_short:g} GB | > {self.max_size_short_minutes:g} min: unlimited"
             )
         else:
             _report(
@@ -1238,21 +1249,23 @@ class Cinema3DPipeline:
             return None
 
         non_video_bytes = self.estimate_non_video_size_bytes(file_path, orig_dur)
-        # Decimal GB (1e9) with 3.5% container/VBV safety margin guarantees output stays <= cap in both GB and GiB
-        cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.965
+        # Decimal GB (1e9) with 3% container/overhead margin lands reliably around ~97-99% of cap_gb
+        cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.97
         min_video_bytes = max(250_000_000.0, cap_gb * 1_000_000_000.0 * 0.35)
         video_budget_bytes = max(min_video_bytes, cap_bytes_safe - non_video_bytes)
 
         hard_max_kbps = 80000 if use_4kmax else 60000
-        # In Capped-CQ VBR (cq + b=0 + maxrate), setting maxrate to the exact video budget ceiling
-        # lets quiet scenes drop freely in bitrate while mathematically preventing total size overshoot.
-        cap_ceiling_kbps = int((video_budget_bytes * 8.0) / (orig_dur * 1000.0))
-        maxrate_kbps = max(4000, min(hard_max_kbps, cap_ceiling_kbps))
-        bufsize_kbps = min(hard_max_kbps * 2, max(maxrate_kbps * 2, maxrate_kbps * 4))
+        # Target-Bitrate VBR (rc=vbr, b=target, maxrate=target*1.35, no cq):
+        # Fills the full budget to avoid dark-scene starvation while allowing +35% burst headroom.
+        target_kbps = int((video_budget_bytes * 8.0) / (orig_dur * 1000.0))
+        target_kbps = max(4000, min(hard_max_kbps, target_kbps))
+        maxrate_kbps = max(target_kbps, min(hard_max_kbps, int(round(target_kbps * 1.35))))
+        bufsize_kbps = min(hard_max_kbps * 2, max(maxrate_kbps * 2, target_kbps * 2))
 
         return {
             "cap_gb": cap_gb,
             "audio_gb": round(non_video_bytes / 1_000_000_000.0, 2),
+            "target_kbps": target_kbps,
             "maxrate_kbps": maxrate_kbps,
             "bufsize_kbps": bufsize_kbps,
         }
@@ -1935,16 +1948,17 @@ class Cinema3DPipeline:
         mode_tag = "4KMAX" if use_4kmax else ("4KHSBS" if use_4khsbs else "MV-HEVC")
 
         if size_cap_plan:
+            t_k = size_cap_plan["target_kbps"]
             m_k = size_cap_plan["maxrate_kbps"]
             b_k = size_cap_plan["bufsize_kbps"]
             lvl_str = "" if use_4kmax else "level=5.1, "
             print(
-                f" -> [{mode_tag} CAP] True Capped-CQ VBR for <= {size_cap_plan['cap_gb']:g} GB "
-                f"(tier=high, {lvl_str}cq={final_crf}, b:v=0, maxrate={m_k}k, bufsize={b_k}k, preset={nv_preset})"
+                f" -> [{mode_tag} CAP] Target-Bitrate VBR for ~{size_cap_plan['cap_gb']:g} GB "
+                f"(tier=high, {lvl_str}b:v={t_k}k, maxrate={m_k}k, bufsize={b_k}k, preset={nv_preset})"
             )
             nvenc_rate_args = [
-                "-cq", final_crf, "-b:v", "0", "-rc", "vbr",
-                "-maxrate", f"{m_k}k", "-bufsize", f"{b_k}k", "-refs", "4", "-g", gop_2s
+                "-rc", "vbr", "-b:v", f"{t_k}k", "-maxrate", f"{m_k}k", "-bufsize", f"{b_k}k",
+                "-refs", "4", "-g", gop_2s
             ]
         elif use_4kmax:
             print(f" -> [4KMAX] Applying decoder-safe NVENC limits (tier=high, preset={nv_preset}, cq={final_crf}, maxrate=80M, bufsize=160M, refs=4, g={gop_2s})")
@@ -2029,9 +2043,10 @@ class Cinema3DPipeline:
         size_cap_plan = self.compute_size_cap_plan(abs_input_video, orig_dur, use_4kmax)
         if size_cap_plan:
             print(
-                f" -> [SIZE-CAP] Target <= {size_cap_plan['cap_gb']:g} GB "
+                f" -> [SIZE-CAP] Target ~{size_cap_plan['cap_gb']:g} GB "
                 f"(duration {orig_dur / 60.0:.1f} min, audio/subs ~{size_cap_plan['audio_gb']:.2f} GB) -> "
-                f"Capped-CQ VBR: cq={eff_crf}, maxrate={size_cap_plan['maxrate_kbps']}k, bufsize={size_cap_plan['bufsize_kbps']}k"
+                f"Target-Bitrate VBR: b:v={size_cap_plan['target_kbps']}k, "
+                f"maxrate={size_cap_plan['maxrate_kbps']}k, bufsize={size_cap_plan['bufsize_kbps']}k"
             )
 
         resume_preprocessing, resume_3d_rendering = False, False
@@ -2040,13 +2055,13 @@ class Cinema3DPipeline:
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
             "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "4khsbs": use_4khsbs,
-            "grain": apply_denoise, "ver": 25
+            "grain": apply_denoise, "ver": 26
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
-            "cap_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
+            "cap_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
-            "4khsbs": use_4khsbs, "ver": 25
+            "4khsbs": use_4khsbs, "ver": 26
         }
 
         same_prep, same_render, saved_detected_var = False, False, False
@@ -2244,7 +2259,7 @@ class Cinema3DPipeline:
 
                 iw3_preset = "p5" if is_4k_eye_input else "p7"
                 rate_desc = (
-                    f"Capped-CQ {eff_crf} <= {size_cap_plan['cap_gb']:g} GB ({size_cap_plan['maxrate_kbps']}k)"
+                    f"Target-VBR ~{size_cap_plan['cap_gb']:g} GB ({size_cap_plan['target_kbps']}k)"
                     if size_cap_plan else f"CQ/CRF {eff_crf}"
                 )
                 print(
@@ -2261,15 +2276,19 @@ class Cinema3DPipeline:
                 iw3_env["IW3_CAP_LEVEL"] = "" if use_4kmax else "5.1"
 
                 if size_cap_plan:
+                    iw3_env["IW3_CAP_TARGET_KBPS"] = str(size_cap_plan["target_kbps"])
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = str(size_cap_plan["maxrate_kbps"])
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = str(size_cap_plan["bufsize_kbps"])
                 elif use_4kmax:
+                    iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "80000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "160000"
                 elif use_4khsbs:
+                    iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "60000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "120000"
                 else:
+                    iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "0"
 
                 iw3_command = iw3_entry + [
