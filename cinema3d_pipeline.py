@@ -963,7 +963,7 @@ class Cinema3DPipeline:
         elif self.default_4kmax:
             _report("ok", "Default 3D format", "Dual-4K Full-SBS (7680x2160, 4kmax)")
         elif self.default_4khsbs:
-            _report("ok", "Default 3D format", "4K Half-SBS (3840x2160, 4khsbs -> AR glasses / 4K TV)")
+            _report("ok", "Default 3D format", "4K Half-SBS (3840x2160 16:9 auto-padded, 4khsbs -> AR glasses / 4K TV)")
         else:
             _report("ok", "Default 3D format", "1080p Full-SBS (3840x1080, standard)")
 
@@ -2058,18 +2058,33 @@ class Cinema3DPipeline:
         target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
 
         if use_4khsbs:
-            # 4K Half-SBS: halve width per eye while preserving full 4K vertical resolution (e.g. 1920x2160 -> 3840x2160)
+            # 4K Half-SBS: halve width per eye while preserving full 4K vertical resolution,
+            # and always pad to exact 16:9 (1920x2160/eye -> 3840x2160 Half-SBS) so AR glasses & 4K 3D TVs
+            # never stretch cropped 2.39:1 / 2.00:1 / 1.85:1 / 4:3 frames.
             target_w = max(4, int(round((full_eye_w / 2.0) / 4.0)) * 4)
             pad_eye_max_w = max_eye_w // 2
-            needs_pad = (not is_var_imax and target_h > 0 and (full_eye_w / float(target_h)) < 1.75 and target_w < pad_eye_max_w)
+            pad_w = pad_eye_max_w if target_w < pad_eye_max_w else target_w
+            pad_h = max_eye_h if target_h < max_eye_h else target_h
+            pad_x = ((pad_w - target_w) // 2) & ~1 if pad_w > target_w else 0
+            pad_y = ((pad_h - target_h) // 2) & ~1 if pad_h > target_h else 0
+            if pad_x > 0 or pad_y > 0:
+                eye_pad_post = f",pad={pad_w}:{pad_h}:{pad_x}:{pad_y}:color=black"
+                sbs_out_w, sbs_out_h = pad_w * 2, pad_h
+                pad_note = f" -> 16:9 padded {pad_w}x{pad_h}"
+            else:
+                eye_pad_post = ""
+                sbs_out_w, sbs_out_h = target_w * 2, target_h
+                pad_note = ""
         else:
             target_w = full_eye_w
             pad_eye_max_w = max_eye_w
             needs_pad = (not is_var_imax and target_h > 0 and (target_w / float(target_h)) < 1.75 and target_w < pad_eye_max_w)
+            pad_x = ((pad_eye_max_w - target_w) // 2) & ~1 if needs_pad else 0
+            eye_pad_post = f",pad={pad_eye_max_w}:{target_h}:{pad_x}:0:color=black" if pad_x > 0 else ""
+            sbs_out_w = (pad_eye_max_w * 2) if pad_x > 0 else (target_w * 2)
+            sbs_out_h = target_h
+            pad_note = f" -> 16:9 padded {pad_eye_max_w}x{target_h}" if pad_x > 0 else ""
 
-        pad_x = ((pad_eye_max_w - target_w) // 2) & ~1 if needs_pad else 0
-        eye_pad_post = f",pad={pad_eye_max_w}:{target_h}:{pad_x}:0:color=black" if pad_x > 0 else ""
-        sbs_out_w = (pad_eye_max_w * 2) if pad_x > 0 else (target_w * 2)
         denoise_post = ",hqdn3d=2:1.5:3:2.25" if apply_denoise else ""
         vk_idx = self.vulkan_gpu_idx or "0"
         sbs_label = "Half-SBS" if use_4khsbs else "Full-SBS"
@@ -2092,11 +2107,11 @@ class Cinema3DPipeline:
                     "tonemapping=bt.2390:peak_detect=1:gamut_mode=relative:deband=1:apply_dolbyvision=1"
                 )
 
-            print(f" -> [VULKAN] Rendering dual-eye L/R ({target_w}x{target_h}/eye) + hstack -> {sbs_out_w}x{target_h} {sbs_label}...")
+            print(f" -> [VULKAN] Rendering dual-eye L/R ({target_w}x{target_h}/eye{pad_note}) + hstack -> {sbs_out_w}x{sbs_out_h} {sbs_label}...")
             fc_graph = f"[{left_spec}]{eye_pl}{eye_pad_post}[l];[{right_spec}]{eye_pl}{eye_pad_post}[r];[l][r]hstack=inputs=2{denoise_post},setsar=1[vout]"
             hw_args = ["-init_hw_device", f"vulkan=vk:{vk_idx}", "-filter_hw_device", "vk"]
         else:
-            print(f" -> [MV-HEVC SDR] Rendering dual-eye L/R ({target_w}x{target_h}/eye) + hstack -> {sbs_out_w}x{target_h} {sbs_label}...")
+            print(f" -> [MV-HEVC SDR] Rendering dual-eye L/R ({target_w}x{target_h}/eye{pad_note}) + hstack -> {sbs_out_w}x{sbs_out_h} {sbs_label}...")
             fc_graph = (
                 f"[{left_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[l];"
                 f"[{right_spec}]{crop_prefix_sdr}format=yuv420p10le,scale={target_w}:{target_h}:flags=lanczos{eye_pad_post}[r];"
@@ -2239,6 +2254,8 @@ class Cinema3DPipeline:
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
             "4khsbs": use_4khsbs, "ver": 26
         }
+        if use_4khsbs:
+            current_render_sig["pad_169"] = True
 
         same_prep, same_render, saved_detected_var = False, False, False
         if os.path.exists(self.temp_state_file):
@@ -2330,7 +2347,7 @@ class Cinema3DPipeline:
                             abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var
                         )
                     _save_state(is_var_imax)
-                    needs_scale = (is_4k and not is_4k_eye_input) or (is_4k_eye_input and orig_w < 3840 and orig_h < 2160)
+                    needs_scale = (is_4k and not is_4k_eye_input) or (is_4k_eye_input and ((orig_w < 3840 and orig_h < 2160) or orig_w > 3840 or orig_h > 2160))
                     needs_preprocessing = needs_scale or is_hdr or needs_recode or apply_denoise or (is_imax and not is_var_imax) or bool(detected_crop)
 
                 if needs_preprocessing:
@@ -2417,7 +2434,13 @@ class Cinema3DPipeline:
                         return False
 
                 src_w, src_h = self.get_video_dimensions(source_for_rendering)
-                use_pillarbox_pad = (not is_var_imax and src_h > 0 and (src_w / src_h) < 1.75)
+                src_ar = (src_w / float(src_h)) if src_h > 0 else (16.0 / 9.0)
+                # Always restore 16:9 letterbox/pillarbox in 4khsbs mode after clean bar-free 3D inference
+                # so AR glasses & 4K 3D TVs never stretch cropped movies vertically; keep pillarbox-only for 1080p/4kmax.
+                use_pad_169 = (
+                    (use_4khsbs and src_h > 0 and abs(src_ar - (16.0 / 9.0)) > 0.01)
+                    or (not is_var_imax and src_h > 0 and src_ar < 1.75)
+                )
 
                 # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4K modes
                 eff_workers = self.max_workers
@@ -2478,7 +2501,9 @@ class Cinema3DPipeline:
                 ]
                 if use_4khsbs:
                     iw3_command.append("--half-sbs")
-                if use_pillarbox_pad:
+                if use_pad_169:
+                    if use_4khsbs:
+                        print(f" -> [4KHSBS] Clean cropped {src_w}x{src_h} depth inference + post-3D --pad-mode 16:9 (exact 3840x2160 Half-SBS)")
                     iw3_command.extend(["--pad-mode", "16:9"])
 
                 try:
