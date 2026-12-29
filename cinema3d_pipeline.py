@@ -15,6 +15,7 @@ APP_BANNER = "3D CINEMA BATCH GENERATOR (2D-to-3D + VAR-IMAX + MV-HEVC + 4KHSBS 
 VIDEO_EXTS = (".mkv", ".mp4", ".mov", ".m4v")
 SE_URL = "https://github.com/SubtitleEdit/subtitleedit/releases/download/4.0.7/SE407.zip"
 VDA_MODEL_URL = "https://huggingface.co/depth-anything/Video-Depth-Anything-Large/resolve/main/video_depth_anything_vitl.pth"
+VDA_METRIC_MODEL_URL = "https://huggingface.co/depth-anything/Metric-Video-Depth-Anything-Large/resolve/main/metric_video_depth_anything_vitl.pth"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.json")
@@ -179,7 +180,7 @@ def run_interactive_setup(config_path):
         mkvpropedit_bin = ask_path("MKVToolNix mkvpropedit.exe", ex_tools.get("mkvpropedit_bin", ""), must_exist_file=True)
 
     se_default = ex_tools.get("subtitle_edit_dir") or os.path.join(py_parent, "SubtitleEdit")
-    se_dir = ask_path("Subtitle Edit folder (SE 4 or SE 5 with seconv; auto-downloaded if missing)", se_default)
+    se_dir = ask_path("Subtitle Edit folder (SE 4 or SE 5.5+ seconv; auto-downloaded if missing)", se_default)
     auto_dl_se = input("Auto-download Subtitle Edit 4 Portable if not present? [Y/n]: ").strip().lower() not in ("n", "no")
 
     # --- STEP 3: GPU & ENCODING DEFAULTS ---
@@ -326,9 +327,10 @@ def load_config(config_path):
 # =========================================================
 # IN-MEMORY GPU RUNNER FOR iw3:
 #   1) Optional Variable Aspect Ratio (VAR / IMAX) bar-neutralization hook
-#   2) VBR encoder hook:
+#      (supports Any_V3_Mono_01 as well as VDA_L / VDA_Metric_L / VDA_Stream_L)
+#   2) AQ + B-Pyramid VBR encoder hook across all profiles:
 #      - Target-Bitrate VBR (b + maxrate, no cq) when max_size_gb is enabled
-#      - Capped-CQ VBR (cq + b=0 + maxrate) for uncapped 4khsbs / 4kmax
+#      - Capped-CQ VBR (cq + b=0 + maxrate) for 1080p Full-SBS, 4khsbs & 4kmax
 # =========================================================
 IW3_RUNNER_CODE = r'''import os, sys, collections, threading, inspect
 if os.getcwd() not in sys.path:
@@ -410,7 +412,7 @@ if os.environ.get("IW3_VAR_HOOK", "0") == "1":
         cls_name = dm.__class__.__name__
         vda_mod = sys.modules.get(dm.__class__.__module__)
 
-        if cls_name == "VideoDepthAnythingModel" and vda_mod is not None and hasattr(vda_mod, "batch_preprocess_da"):
+        if "VideoDepthAnything" in cls_name and vda_mod is not None and hasattr(vda_mod, "batch_preprocess_da") and hasattr(dm, "minmax_normalize_chw"):
             if not getattr(vda_mod, "_var_hooked", False):
                 bq, ql = collections.deque(), threading.RLock()
                 orig_pre = vda_mod.batch_preprocess_da
@@ -520,9 +522,10 @@ _cap_maxrate_kbps = int(os.environ.get("IW3_CAP_MAXRATE_KBPS", "0") or "0")
 if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
     _eff_maxrate_kbps = _cap_maxrate_kbps if _cap_maxrate_kbps > 0 else _cap_target_kbps
     _cap_bufsize_kbps = int(os.environ.get("IW3_CAP_BUFSIZE_KBPS", str(_eff_maxrate_kbps * 2)) or str(_eff_maxrate_kbps * 2))
-    _nvenc_cq = os.environ.get("IW3_NVENC_CQ", "17").strip() or "17"
+    _nvenc_cq = os.environ.get("IW3_NVENC_CQ", "14").strip() or "14"
     _cap_level = os.environ.get("IW3_CAP_LEVEL", "").strip()
     _multipass_mode = os.environ.get("IW3_NVENC_MULTIPASS", "fullres").strip() or "fullres"
+    _nvenc_lookahead = os.environ.get("IW3_NVENC_LOOKAHEAD", "32").strip() or "32"
 
     def _apply_cap_to_cfg(cfg):
         opts = None
@@ -543,20 +546,23 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
                 hook_msg = (
-                    f" -> [VBR-HOOK] iw3 Target-Bitrate VBR active: b={_cap_target_kbps}k, "
-                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
+                    f" -> [VBR-HOOK] iw3 Target-Bitrate VBR + AQ active: b={_cap_target_kbps}k, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, lookahead={_nvenc_lookahead}"
                 )
             else:
-                # Uncapped 4khsbs / 4kmax: Capped-CQ VBR with decoder-safe ceiling
+                # Uncapped 1080p Full-SBS / 4khsbs / 4kmax: AQ-assisted Capped-CQ VBR with decoder-safe VBV ceiling
                 opts["cq"] = _nvenc_cq
                 opts["b"] = "0"
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
                 hook_msg = (
-                    f" -> [VBR-HOOK] iw3 Capped-CQ VBR active: cq={_nvenc_cq}, b=0, "
-                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k"
+                    f" -> [VBR-HOOK] iw3 Capped-CQ VBR + AQ active: cq={_nvenc_cq}, b=0, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, lookahead={_nvenc_lookahead}"
                 )
             opts["multipass"] = _multipass_mode
+            opts["b_ref_mode"] = "middle"
+            opts["rc-lookahead"] = _nvenc_lookahead
+            opts["refs"] = "4"
             opts["spatial-aq"] = "1"
             opts["temporal-aq"] = "1"
             opts["aq-strength"] = "8"
@@ -642,6 +648,7 @@ class Cinema3DPipeline:
 
         self.vda_checkpoint_dir = os.path.join(self.nunif_dir, "iw3", "pretrained_models", "hub", "checkpoints")
         self.vda_checkpoint_path = os.path.join(self.vda_checkpoint_dir, "video_depth_anything_vitl.pth")
+        self.vda_metric_checkpoint_path = os.path.join(self.vda_checkpoint_dir, "metric_video_depth_anything_vitl.pth")
 
         self.output_suffix = e.get("output_suffix", "3FX")
         self.prep_crf = str(e.get("prep_crf", "12"))
@@ -675,12 +682,15 @@ class Cinema3DPipeline:
 
         self.vulkan_gpu_idx = None
         self.detected_vram_gb = 16.0
+        self.iw3_has_hwaccel = False
+        self.iw3_has_disable_offload = False
+        self._iw3_caps_probed = False
         self.failed_files = set()
         self.active_transfer_thread = None
         self._last_sub_tracks = []
 
     # =========================================================
-    # SUBTITLE EDIT 4 / 5 (seconv) DETECTION
+    # SUBTITLE EDIT 4 / 5.5+ (seconv) DETECTION
     # =========================================================
     @staticmethod
     def _get_exe_major_version(exe_path):
@@ -721,11 +731,12 @@ class Cinema3DPipeline:
 
     def _find_nocr_db(self, seconv_path=""):
         search_dirs = []
-        for sub_name in ("Ocr", "nOCR"):
+        for sub_name in ("Ocr", "nOCR", ""):
             if self.se_dir:
-                search_dirs.append(os.path.join(self.se_dir, sub_name))
+                search_dirs.append(os.path.join(self.se_dir, sub_name) if sub_name else self.se_dir)
             if seconv_path:
-                search_dirs.append(os.path.join(os.path.dirname(seconv_path), sub_name))
+                base_seconv = os.path.dirname(seconv_path)
+                search_dirs.append(os.path.join(base_seconv, sub_name) if sub_name else base_seconv)
         for env_key in ("APPDATA", "LOCALAPPDATA"):
             base = os.environ.get(env_key, "")
             if base:
@@ -802,6 +813,25 @@ class Cinema3DPipeline:
         self.se_bin = ""
         self.se_nocr_db = ""
         return self.se_mode, "", ""
+
+    def probe_iw3_capabilities(self):
+        if self._iw3_caps_probed:
+            return self.iw3_has_hwaccel, self.iw3_has_disable_offload
+        self._iw3_caps_probed = True
+        if not (os.path.isfile(self.python_bin) and os.path.isdir(self.nunif_dir)):
+            return False, False
+        try:
+            res = subprocess.run(
+                [self.python_bin, "-m", "iw3", "-h"], cwd=self.nunif_dir,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=25
+            )
+            help_txt = (res.stdout or "") + "\n" + (res.stderr or "")
+            self.iw3_has_hwaccel = "--hwaccel" in help_txt
+            self.iw3_has_disable_offload = "--disable-frame-offload" in help_txt
+        except Exception:
+            pass
+        return self.iw3_has_hwaccel, self.iw3_has_disable_offload
 
     # =========================================================
     # PRE-FLIGHT PREREQUISITE CHECK
@@ -935,6 +965,17 @@ class Cinema3DPipeline:
                 _report("fail", "PyTorch / iw3 probe", str(e))
                 ok = False
 
+            has_hw, has_no_offload = self.probe_iw3_capabilities()
+            caps = []
+            if has_hw:
+                caps.append("--hwaccel cuda")
+            if has_no_offload:
+                caps.append("--disable-frame-offload")
+            if caps:
+                _report("ok", "iw3 GPU capabilities", ", ".join(caps))
+            else:
+                _report("warn", "iw3 GPU capabilities", "Run nunif update.bat to unlock --hwaccel cuda & --disable-frame-offload")
+
         se_mode, se_bin, se_ver = self.detect_subtitle_tool()
         if se_mode == "seconv":
             ver_suffix = f" ({se_ver})" if se_ver else ""
@@ -942,7 +983,7 @@ class Cinema3DPipeline:
             if self.se_nocr_db:
                 _report("ok", "Subtitle Edit nOCR DB", self.se_nocr_db)
             else:
-                _report("warn", "Subtitle Edit nOCR DB", "No .nocr DB found in Ocr/ or nOCR/; PGS/VobSub nOCR requires Latin.nocr")
+                _report("warn", "Subtitle Edit nOCR DB", "No .nocr DB found in subtitle_edit_dir / Ocr/; PGS/VobSub nOCR requires Latin.nocr")
         elif se_mode == "se4":
             ver_suffix = f" ({se_ver})" if se_ver else ""
             _report("ok", "Subtitle Edit 4 (nOCR)", f"{se_bin}{ver_suffix}")
@@ -951,7 +992,7 @@ class Cinema3DPipeline:
                 "warn",
                 f"Subtitle Edit 5 detected ({se_ver}) without seconv.exe",
                 f"{se_bin} | SE 5 GUI cannot run '/convert' headless (would hang). "
-                "Add seconv.exe to subtitle_edit_dir (or PATH), or point subtitle_edit_dir to an empty folder for SE 4.0.7 auto-download."
+                "Extract SeConv-Windows-x64.zip (seconv.exe + Latin.nocr) into subtitle_edit_dir, or point subtitle_edit_dir to an empty folder for SE 4.0.7 auto-download."
             )
         elif se_mode == "auto_download":
             _report("warn", "Subtitle Edit (nOCR)", "Not installed yet (will auto-download SE 4.0.7 Portable on startup)")
@@ -986,7 +1027,7 @@ class Cinema3DPipeline:
             _report(
                 "ok",
                 "Output size cap",
-                f"Disabled (CRF {self.final_crf} / 4khsbs CRF {self.final_crf_4khsbs} / 4kmax CRF {self.final_crf_4kmax})"
+                f"Disabled (AQ Capped-CQ VBR: CRF {self.final_crf} / 4khsbs CRF {self.final_crf_4khsbs} / 4kmax CRF {self.final_crf_4kmax})"
             )
 
         if ok:
@@ -1167,7 +1208,7 @@ class Cinema3DPipeline:
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
-                )
+                        )
             else:
                 proc.kill()
             t_out.join(timeout=3)
@@ -1240,11 +1281,14 @@ class Cinema3DPipeline:
                 return True
         return False
 
-    def ensure_vda_model(self):
+    def ensure_vda_model(self, metric=False):
         os.makedirs(self.vda_checkpoint_dir, exist_ok=True)
-        if not os.path.exists(self.vda_checkpoint_path):
-            print("\n[VDA-SETUP] Downloading 'video_depth_anything_vitl.pth' (~1.35 GB)...")
-            tmp_download = self.vda_checkpoint_path + ".part"
+        target_path = self.vda_metric_checkpoint_path if metric else self.vda_checkpoint_path
+        target_url = VDA_METRIC_MODEL_URL if metric else VDA_MODEL_URL
+        ckpt_name = os.path.basename(target_path)
+        if not os.path.exists(target_path):
+            print(f"\n[VDA-SETUP] Downloading '{ckpt_name}' (~1.35 GB)...")
+            tmp_download = target_path + ".part"
             try:
                 def _progress(b_num, b_size, t_size):
                     if t_size > 0:
@@ -1254,9 +1298,9 @@ class Cinema3DPipeline:
                         sys.stdout.write(f"\r    -> Download: {pct:5.1f}% ({mb_done} / {mb_tot} MB)")
                         sys.stdout.flush()
 
-                urllib.request.urlretrieve(VDA_MODEL_URL, tmp_download, reporthook=_progress)
+                urllib.request.urlretrieve(target_url, tmp_download, reporthook=_progress)
                 print()
-                shutil.move(tmp_download, self.vda_checkpoint_path)
+                shutil.move(tmp_download, target_path)
                 return True
             except Exception as e:
                 print(f"\n -> [ERROR] VDA model download failed: {e}")
@@ -1544,11 +1588,11 @@ class Cinema3DPipeline:
         p = e ** (1.0 / m2)
         return 10000.0 * ((max(p - c1, 0.0) / max(c2 - c3 * p, 1e-9)) ** (1.0 / m1))
 
-    def get_mvhevc_rpu_nits(self, file_path, orig_dur):
+def get_mvhevc_rpu_nits(self, file_path, orig_dur):
         seek_t = min(120.0, max(5.0, orig_dur * 0.10)) if orig_dur > 10 else 0.0
         cmd = [
             self.ffprobe_bin, "-hide_banner", "-v", "warning", "-select_streams", "V:0",
-            "-read_intervals", f"{seek_t:.1f}%+#2", "-show_frames", file_path
+            "-read_intervals", f"{seek_t:.1f}%+#8", "-show_frames", file_path
         ]
         try:
             res = subprocess.run(
@@ -1629,7 +1673,10 @@ class Cinema3DPipeline:
         for ext in VIDEO_EXTS:
             while cleaned.lower().endswith(ext):
                 cleaned = cleaned[:-len(ext)].strip()
-        for tag in ("nocrop", "imax", "var", "mvhevc", "4kmax", "4khsbs", "grain", "animation", "vda", "3d", "sbs", "hsbs", "fsbs", "mvc"):
+        for tag in (
+            "nocrop", "imax", "var", "mvhevc", "4kmax", "4khsbs", "grain",
+            "animation", "vdam", "vda", "3d", "sbs", "hsbs", "fsbs", "mvc"
+        ):
             cleaned = self.remove_tag_cleanly(cleaned, tag)
         return cleaned
 
@@ -2094,7 +2141,7 @@ class Cinema3DPipeline:
                 linear_gain = 203.0 / max(10.0, rpu_nits)
                 print(f" -> [MV-HEVC RPU] source_max_pq={rpu_pq} ({rpu_nits:.1f} nits) -> 32-bit linear shader ({linear_gain:.3f}x -> 203 nits)")
                 eye_pl = (
-                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:upscaler=spline36:downscaler=spline36:"
+                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
                     f"custom_shader_path='{shader_path_escaped}':format=yuv420p10le:colorspace=bt709:"
                     "color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=clip:"
                     "gamut_mode=relative:deband=1:apply_dolbyvision=1"
@@ -2102,7 +2149,7 @@ class Cinema3DPipeline:
             else:
                 print(f" -> [MV-HEVC HDR] {rpu_nits:.0f} nits detected -> BT.2390 tonemapping")
                 eye_pl = (
-                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:upscaler=spline36:downscaler=spline36:"
+                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
                     "format=yuv420p10le:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:"
                     "tonemapping=bt.2390:peak_detect=1:gamut_mode=relative:deband=1:apply_dolbyvision=1"
                 )
@@ -2213,6 +2260,8 @@ class Cinema3DPipeline:
     ):
         if self.vulkan_gpu_idx is None:
             self.vulkan_gpu_idx, _ = self.detect_nvidia_vulkan_index()
+        if not self._iw3_caps_probed:
+            self.probe_iw3_capabilities()
 
         if use_4kmax and use_4khsbs:
             use_4khsbs = False
@@ -2222,7 +2271,9 @@ class Cinema3DPipeline:
         is_4k, is_hdr, needs_recode, detected_mvhevc = self.analyze_video(abs_input_video)
         is_mvhevc_mode = bool(force_mvhevc or detected_mvhevc)
 
-        if not is_mvhevc_mode and depth_model == "VDA_L" and not self.ensure_vda_model():
+        is_vda_family = depth_model.upper().startswith("VDA_")
+        is_vda_metric = "METRIC" in depth_model.upper()
+        if not is_mvhevc_mode and is_vda_family and depth_model.upper().endswith("_L") and not self.ensure_vda_model(metric=is_vda_metric):
             return False
 
         is_4k_eye_input = bool(use_4kmax or use_4khsbs)
@@ -2245,14 +2296,14 @@ class Cinema3DPipeline:
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
             "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "4khsbs": use_4khsbs,
-            "grain": apply_denoise, "ver": 26
+            "grain": apply_denoise, "ver": 27
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
             "cap_target_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
             "cap_maxrate_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
-            "4khsbs": use_4khsbs, "ver": 26
+            "4khsbs": use_4khsbs, "ver": 27
         }
         if use_4khsbs:
             current_render_sig["pad_169"] = True
@@ -2368,9 +2419,9 @@ class Cinema3DPipeline:
                         vf_filters = []
                         if is_hdr:
                             placebo_fmt = "yuv420p10le" if apply_denoise else "p010le"
-                            print(f"    Starting GPU tonemapping pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo -> {target_w}x{target_h})...")
+                            print(f"    Starting GPU tonemapping pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo ewa_lanczos -> {target_w}x{target_h})...")
                             vf_filters.append(
-                                f"libplacebo={crop_opts}w={target_w}:h={target_h}:upscaler=spline36:downscaler=spline36:"
+                                f"libplacebo={crop_opts}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
                                 f"format={placebo_fmt}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:"
                                 "range=tv:tonemapping=bt.2390:gamut_mode=perceptual:deband=1:peak_detect=1:apply_dolbyvision=1"
                             )
@@ -2445,7 +2496,7 @@ class Cinema3DPipeline:
                 # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4K modes
                 eff_workers = self.max_workers
                 if is_4k_eye_input:
-                    if depth_model == "VDA_L":
+                    if is_vda_family:
                         eff_batch = "2" if self.detected_vram_gb >= 22.0 else "1"
                     elif self.detected_vram_gb >= 22.0:
                         eff_batch = str(min(int(batch_size), 4))
@@ -2459,19 +2510,19 @@ class Cinema3DPipeline:
                 iw3_preset = "p5" if is_4k_eye_input else "p7"
                 rate_desc = (
                     f"Target-Bitrate VBR ~{size_cap_plan['cap_gb']:g} GB ({size_cap_plan['target_kbps']}k, max {size_cap_plan['maxrate_kbps']}k)"
-                    if size_cap_plan else f"CQ/CRF {eff_crf}"
+                    if size_cap_plan else f"AQ Capped-CQ VBR {eff_crf}"
                 )
                 print(
                     f"\n[2/4] Starting iw3 3D rendering ({out_mode_label}, {rate_desc}, Preset {iw3_preset}, "
                     f"Div {divergence}, Model {depth_model}, Res {resolution}, Batch {eff_batch}, Workers {eff_workers})..."
                 )
 
-                need_runner = bool(is_var_imax or size_cap_plan or is_4k_eye_input)
-                iw3_entry = [self.python_bin, self.temp_iw3_runner] if (need_runner and self.ensure_iw3_runner_script()) else [self.python_bin, "-m", "iw3"]
+                iw3_entry = [self.python_bin, self.temp_iw3_runner] if self.ensure_iw3_runner_script() else [self.python_bin, "-m", "iw3"]
                 iw3_env = os.environ.copy()
                 iw3_env["IW3_VAR_HOOK"] = "1" if is_var_imax else "0"
                 iw3_env["IW3_NVENC_CQ"] = str(eff_crf)
                 iw3_env["IW3_NVENC_MULTIPASS"] = "qres" if is_4k_eye_input else "fullres"
+                iw3_env["IW3_NVENC_LOOKAHEAD"] = "16" if use_4kmax else "32"
                 iw3_env["IW3_CAP_LEVEL"] = "" if use_4kmax else "5.1"
 
                 if size_cap_plan:
@@ -2482,13 +2533,11 @@ class Cinema3DPipeline:
                     iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "80000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "160000"
-                elif use_4khsbs:
+                else:
+                    # Both standard 1080p Full-SBS and 4khsbs receive AQ + B-Pyramid + L5.1 60 Mbps VBV protection
                     iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "60000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "120000"
-                else:
-                    iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
-                    iw3_env["IW3_CAP_MAXRATE_KBPS"] = "0"
 
                 iw3_command = iw3_entry + [
                     "-i", source_for_rendering, "-o", self.temp_silent_3d,
@@ -2499,6 +2548,20 @@ class Cinema3DPipeline:
                     "--scene-detect", "--video-codec", "hevc_nvenc", "--pix-fmt", "yuv420p10le",
                     "--preset", iw3_preset, "--crf", eff_crf, "--yes"
                 ]
+
+                extra_gpu_flags = []
+                if self.iw3_has_hwaccel:
+                    iw3_command.extend(["--hwaccel", "cuda"])
+                    extra_gpu_flags.append("--hwaccel cuda")
+
+                min_vram_no_offload = 23.0 if is_4k_eye_input else (22.0 if is_vda_family else 15.0)
+                if self.iw3_has_disable_offload and self.detected_vram_gb >= min_vram_no_offload:
+                    iw3_command.append("--disable-frame-offload")
+                    extra_gpu_flags.append("--disable-frame-offload")
+
+                if extra_gpu_flags:
+                    print(f" -> [IW3-GPU] Active hardware accelerations: {', '.join(extra_gpu_flags)}")
+
                 if use_4khsbs:
                     iw3_command.append("--half-sbs")
                 if use_pad_169:
@@ -2704,6 +2767,10 @@ class Cinema3DPipeline:
                     use_divergence = self.anim_divergence
                     print(f"[TAG] 'animation' -> Divergence set to {use_divergence}")
                     base_name = self.remove_tag_cleanly(base_name, "animation")
+                if re.search(r"(?i)(?<![A-Za-z0-9])vdam(?![A-Za-z0-9])", base_name):
+                    use_model, use_resolution, use_batch = "VDA_Metric_L", self.vda_resolution, self.vda_batch_size
+                    print(f"[TAG] 'vdam' -> Metric Video Depth Anything Large (Res {use_resolution}, Batch {use_batch})")
+                    base_name = self.remove_tag_cleanly(base_name, "vdam")
                 if re.search(r"(?i)(?<![A-Za-z0-9])vda(?![A-Za-z0-9])", base_name):
                     use_model, use_resolution, use_batch = "VDA_L", self.vda_resolution, self.vda_batch_size
                     print(f"[TAG] 'vda' -> Video Depth Anything Large (Res {use_resolution}, Batch {use_batch})")
