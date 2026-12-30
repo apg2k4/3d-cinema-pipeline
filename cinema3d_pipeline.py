@@ -1132,7 +1132,19 @@ class Cinema3DPipeline:
             _report("warn", "Subtitle Edit (nOCR)", "Not found; PGS/VobSub OCR will be skipped")
 
         if self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin):
-            _report("ok", "dovi_tool (optional HDR DV 8.1)", self.dovi_tool_bin)
+            dovi_ver = ""
+            try:
+                vres = subprocess.run(
+                    [self.dovi_tool_bin, "--version"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=5
+                )
+                vlines = [l.strip() for l in ((vres.stdout or "") + "\n" + (vres.stderr or "")).splitlines() if l.strip()]
+                if vlines:
+                    dovi_ver = f" ({vlines[0]})"
+            except Exception:
+                pass
+            _report("ok", "dovi_tool (optional HDR DV 8.1)", f"{self.dovi_tool_bin}{dovi_ver}")
         else:
             _report("info", "dovi_tool (optional HDR DV 8.1)", "Not installed -> 'hdr3d' tag will output HDR10 static metadata")
 
@@ -1996,8 +2008,26 @@ class Cinema3DPipeline:
                     "-i", abs_input_video, "-map", "0:V:0", "-c:v", "copy",
                     "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-",
                 ],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL
             )
+            ff_err_chunks = []
+
+            def _drain_ff_err(stream):
+                try:
+                    data = stream.read()
+                    if data:
+                        ff_err_chunks.append(data.decode("utf-8", errors="replace"))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+            t_ff_err = threading.Thread(target=_drain_ff_err, args=(ff_proc.stderr,), daemon=True)
+            t_ff_err.start()
+
             tool_proc = subprocess.Popen(
                 tool_cmd, stdin=ff_proc.stdout,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -2007,10 +2037,31 @@ class Cinema3DPipeline:
                 ff_proc.stdout.close()
             t_out, t_err = tool_proc.communicate()
             ff_proc.wait()
-            if tool_proc.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 64:
+            t_ff_err.join(timeout=5)
+
+            out_size = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
+            if tool_proc.returncode == 0 and out_size > 64:
                 return True
-            err_lines = [l.strip() for l in ((t_err or "") + "\n" + (t_out or "")).splitlines() if l.strip()]
-            print(f"    [WARN] {label} extraction failed: {err_lines[-1] if err_lines else tool_proc.returncode}")
+
+            stderr_lines = [l.strip() for l in (t_err or "").splitlines() if l.strip()]
+            stdout_lines = [l.strip() for l in (t_out or "").splitlines() if l.strip()]
+            ff_err_lines = [l.strip() for l in "".join(ff_err_chunks).splitlines() if l.strip()]
+
+            detail_parts = [f"rc={tool_proc.returncode}", f"size={out_size} B"]
+            if stderr_lines:
+                detail_parts.append(f"stderr: {' | '.join(stderr_lines[-2:])}")
+            elif tool_proc.returncode == 0 and out_size <= 64:
+                detail_parts.append("no valid metadata NALUs written from HEVC bitstream")
+                if stdout_lines:
+                    detail_parts.append(f"stdout: {stdout_lines[-1]}")
+            elif stdout_lines:
+                detail_parts.append(f"stdout: {stdout_lines[-1]}")
+            if ff_err_lines:
+                detail_parts.append(f"ffmpeg: {ff_err_lines[-1]}")
+
+            print(f"    [WARN] {label} extraction failed ({'; '.join(detail_parts)})")
+            if label == "dovi_tool" and any(k in " ".join(stderr_lines).lower() for k in ("level 253", "unknown metadata", "invalid rpu", "cmv4")):
+                print("    [HINT] Update dovi_tool.exe to v2.3.4+ for 2026 CM v4.0 / Level 253 Dolby Vision WEB-DLs.")
         except Exception as e:
             print(f"    [WARN] {label} extraction error: {e}")
         if os.path.exists(out_path):
@@ -2028,15 +2079,37 @@ class Cinema3DPipeline:
             if self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin):
                 if not (os.path.isfile(self.temp_dovi_rpu) and os.path.getsize(self.temp_dovi_rpu) > 64):
                     dv_prof = hdr_meta.get("dv_profile", 0)
-                    dovi_cmd = [self.dovi_tool_bin, "-m", "2"]
-                    if crop_active:
-                        dovi_cmd.append("-c")
-                    dovi_cmd.extend(["extract-rpu", "-", "-o", self.temp_dovi_rpu])
-                    prof_str = f"Profile {dv_prof} -> Profile 8.1" if dv_prof != 8 else "Profile 8.1"
-                    crop_str = " (L5 active-area zeroed)" if crop_active else ""
-                    print(f" -> [HDR-DOVI] Extracting Dolby Vision RPU ({prof_str}){crop_str}...")
-                    if self._pipe_hevc_to_metadata_tool(abs_input_video, dovi_cmd, self.temp_dovi_rpu, "dovi_tool"):
-                        print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
+                    dv_compat = hdr_meta.get("dv_compat_id", -1)
+                    is_native_p81 = (dv_prof == 8 and dv_compat in (-1, 1))
+                    plain_cmd = [self.dovi_tool_bin, "extract-rpu", "-", "-o", self.temp_dovi_rpu]
+
+                    if is_native_p81 and not crop_active:
+                        print(" -> [HDR-DOVI] Extracting native Dolby Vision Profile 8.1 RPU (bit-exact plain copy, no -m 2)...")
+                        if self._pipe_hevc_to_metadata_tool(abs_input_video, plain_cmd, self.temp_dovi_rpu, "dovi_tool"):
+                            print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
+                    elif is_native_p81 and crop_active:
+                        crop_cmd = [self.dovi_tool_bin, "-c", "extract-rpu", "-", "-o", self.temp_dovi_rpu]
+                        print(" -> [HDR-DOVI] Extracting native Dolby Vision Profile 8.1 RPU (L5 active-area zeroed, no -m 2)...")
+                        if self._pipe_hevc_to_metadata_tool(abs_input_video, crop_cmd, self.temp_dovi_rpu, "dovi_tool"):
+                            print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
+                        else:
+                            print(" -> [HDR-DOVI] Retrying Profile 8.1 RPU via plain bit-exact extract (fallback without -c)...")
+                            if self._pipe_hevc_to_metadata_tool(abs_input_video, plain_cmd, self.temp_dovi_rpu, "dovi_tool"):
+                                print("    [OK] Dolby Vision Profile 8.1 RPU extracted (plain fallback).")
+                    else:
+                        dovi_cmd = [self.dovi_tool_bin, "-m", "2"]
+                        if crop_active:
+                            dovi_cmd.append("-c")
+                        dovi_cmd.extend(["extract-rpu", "-", "-o", self.temp_dovi_rpu])
+                        prof_str = f"Profile {dv_prof or '?'} -> Profile 8.1"
+                        crop_str = " (L5 active-area zeroed)" if crop_active else ""
+                        print(f" -> [HDR-DOVI] Extracting Dolby Vision RPU ({prof_str}){crop_str}...")
+                        if self._pipe_hevc_to_metadata_tool(abs_input_video, dovi_cmd, self.temp_dovi_rpu, "dovi_tool"):
+                            print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
+                        elif dv_prof == 8:
+                            print(" -> [HDR-DOVI] Retrying Profile 8 RPU via plain bit-exact extract (fallback without -m 2)...")
+                            if self._pipe_hevc_to_metadata_tool(abs_input_video, plain_cmd, self.temp_dovi_rpu, "dovi_tool"):
+                                print("    [OK] Dolby Vision Profile 8.1 RPU extracted (plain fallback).")
             else:
                 print(" -> [HDR-INFO] Dolby Vision detected, but dovi_tool.exe not installed -> preserving 10-bit HDR10 static metadata.")
 
@@ -2096,7 +2169,9 @@ class Cinema3DPipeline:
                         cur_hevc = self.temp_hdr10p_hevc
                         injected_labels.append("HDR10+")
                     else:
-                        print("    [WARN] HDR10+ injection failed -> continuing without dynamic HDR10+ SEI.")
+                        h_err = [l.strip() for l in (h_res.stderr or "").splitlines() if l.strip()]
+                        h_detail = f" (rc={h_res.returncode}; stderr: {h_err[-1]})" if h_err else f" (rc={h_res.returncode})"
+                        print(f"    [WARN] HDR10+ injection failed{h_detail} -> continuing without dynamic HDR10+ SEI.")
 
                 if has_rpu and self.dovi_tool_bin:
                     print(" -> [HDR-DOVI] Re-injecting Dolby Vision Profile 8.1 RPU into 3D HEVC stream...")
@@ -2118,7 +2193,9 @@ class Cinema3DPipeline:
                         cur_hevc = self.temp_dovi_hevc
                         injected_labels.insert(0, "Dolby Vision Profile 8.1")
                     else:
-                        print("    [WARN] Dolby Vision RPU injection failed -> falling back to static HDR10.")
+                        d_err = [l.strip() for l in (d_res.stderr or "").splitlines() if l.strip()]
+                        d_detail = f" (rc={d_res.returncode}; stderr: {d_err[-1]})" if d_err else f" (rc={d_res.returncode})"
+                        print(f"    [WARN] Dolby Vision RPU injection failed{d_detail} -> falling back to static HDR10.")
 
                 if injected_labels:
                     injected_str = " + ".join(injected_labels) + " (HDR10 compatible)"
