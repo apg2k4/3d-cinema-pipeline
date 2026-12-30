@@ -247,7 +247,7 @@ def run_interactive_setup(config_path):
     default_4kmax = (fmt_choice == "3")
 
     def_hdr_prompt = "Y/n" if ex_enc.get("default_hdr", False) else "y/N"
-    ans_hdr = input(f"Preserve HDR10 / Dolby Vision 8.1 by default on 2D HDR movies (instead of BT.709 SDR; or use 'hdr3d' tag per file)? [{def_hdr_prompt}]: ").strip().lower()
+    ans_hdr = input(f"Preserve HDR10 / Dolby Vision 8.1 by default on HDR movies (instead of BT.709 SDR; or use 'hdr3d' tag per file)? [{def_hdr_prompt}]: ").strip().lower()
     if ans_hdr in ("y", "yes"):
         default_hdr = True
     elif ans_hdr in ("n", "no"):
@@ -318,6 +318,7 @@ def run_interactive_setup(config_path):
             "default_4khsbs": default_4khsbs,
             "default_4kmax": default_4kmax,
             "default_hdr": default_hdr,
+            "iw3_hwaccel": str(ex_enc.get("iw3_hwaccel", "")),
         },
         "subtitles": subtitles,
     }
@@ -793,6 +794,8 @@ class Cinema3DPipeline:
         self.temp_iw3_runner = os.path.join(self.work_dir, "temp_iw3_runner.py")
         self.temp_mvhevc_shader = os.path.join(self.work_dir, "temp_mvhevc_p20.glsl")
         self.temp_dovi_rpu = os.path.join(self.work_dir, "temp_dovi_rpu.bin")
+        self.temp_dovi_rpu_dedup = os.path.join(self.work_dir, "temp_dovi_rpu_dedup.bin")
+        self.temp_rpu_edit_json = os.path.join(self.work_dir, "temp_rpu_edit.json")
         self.temp_hdr10plus_json = os.path.join(self.work_dir, "temp_hdr10plus.json")
         self.temp_raw_hevc = os.path.join(self.work_dir, "temp_raw_3d.hevc")
         self.temp_hdr10p_hevc = os.path.join(self.work_dir, "temp_hdr10p_3d.hevc")
@@ -1711,6 +1714,40 @@ class Cinema3DPipeline:
             pass
         return 0.0
 
+    def get_video_frame_count(self, file_path):
+        cmd = [
+            self.ffprobe_bin, "-v", "error", "-select_streams", "V:0",
+            "-show_entries", "stream=nb_frames,r_frame_rate,avg_frame_rate,duration:stream_tags:format=duration",
+            "-of", "json", file_path
+        ]
+        try:
+            data = json.loads(subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL))
+            streams = data.get("streams", [])
+            if streams:
+                st = streams[0]
+                nb = str(st.get("nb_frames", "") or "").strip()
+                if nb.isdigit() and int(nb) > 0:
+                    return int(nb)
+                tags = st.get("tags", {}) or {}
+                for k, v in tags.items():
+                    if str(k).lower().startswith("number_of_frames") and str(v).strip().isdigit():
+                        val = int(str(v).strip())
+                        if val > 0:
+                            return val
+                dur = self.get_video_duration(file_path)
+                fps_s = self.get_video_fps(file_path)
+                if dur > 0 and fps_s:
+                    if "/" in str(fps_s):
+                        n, d = map(float, str(fps_s).split("/"))
+                        fps_f = (n / d) if d > 0 else 0.0
+                    else:
+                        fps_f = float(fps_s)
+                    if fps_f > 0:
+                        return int(round(dur * fps_f))
+        except Exception:
+            pass
+        return 0
+
     def estimate_non_video_size_bytes(self, file_path, orig_dur):
         cmd = [self.ffprobe_bin, "-v", "error", "-show_streams", "-of", "json", file_path]
         total_bytes = 0
@@ -1892,6 +1929,8 @@ class Cinema3DPipeline:
     def analyze_hdr_metadata(self, file_path):
         meta = {
             "codec_name": "",
+            "codec_tag": "",
+            "profile": "",
             "color_trc": "",
             "color_space": "",
             "color_primaries": "",
@@ -1902,10 +1941,12 @@ class Cinema3DPipeline:
             "mastering_display": None,
             "max_cll": 0,
             "max_fall": 0,
+            "l6_max_mdl": 0.0,
+            "l6_min_mdl": 0.0,
         }
         cmd = [
             self.ffprobe_bin, "-v", "error", "-select_streams", "V:0",
-            "-read_intervals", "%+#6", "-show_streams", "-show_frames",
+            "-read_intervals", "%+#10", "-show_streams", "-show_frames",
             "-of", "json", file_path
         ]
         try:
@@ -1917,9 +1958,13 @@ class Cinema3DPipeline:
             if streams:
                 st = streams[0]
                 meta["codec_name"] = str(st.get("codec_name", "")).lower()
+                meta["codec_tag"] = str(st.get("codec_tag_string", "")).lower()
+                meta["profile"] = str(st.get("profile", "")).lower()
                 meta["color_trc"] = str(st.get("color_transfer", "")).lower()
                 meta["color_space"] = str(st.get("color_space", "")).lower()
                 meta["color_primaries"] = str(st.get("color_primaries", "")).lower()
+                if meta["codec_tag"] in ("dvh1", "dvhe", "dav1"):
+                    meta["has_dovi_rpu"] = True
                 all_side_data.extend(st.get("side_data_list") or [])
             for fr in (data.get("frames") or []):
                 all_side_data.extend(fr.get("side_data_list") or [])
@@ -1936,6 +1981,10 @@ class Cinema3DPipeline:
                         meta["dv_compat_id"] = int(c_id)
                 elif "dolby vision" in sdt:
                     meta["has_dovi_rpu"] = True
+                    if meta["dv_profile"] == 0:
+                        p = int(sd.get("dv_profile", 0) or sd.get("dovi_profile", 0) or 0)
+                        if p > 0:
+                            meta["dv_profile"] = p
                 elif "smpte2094-40" in sdt or "hdr10+" in sdt:
                     meta["has_hdr10plus"] = True
                 elif "mastering display" in sdt and meta["mastering_display"] is None:
@@ -1967,9 +2016,32 @@ class Cinema3DPipeline:
                         meta["max_cll"] = m_c
                     if m_a > 0:
                         meta["max_fall"] = m_a
+
+            # Infer Profile 20 on MP4/MOV Multiview dvh1 / IPTPQc2 streams when container omits dvcC/dvvC record
+            if "multiview" in meta["profile"] and (meta["has_dovi_rpu"] or "ipt" in meta["color_space"]):
+                meta["has_dovi_rpu"] = True
+                if meta["dv_profile"] == 0:
+                    meta["dv_profile"] = 20
         except Exception as e:
             print(f"    [WARN] HDR metadata probe warning: {e}")
         return meta
+
+    @staticmethod
+    def _should_zero_dovi_l5(use_4khsbs, use_4kmax, orig_w, orig_h, detected_crop, is_imax):
+        # 1080p Full-SBS (height 1080 vs 2160) and 4kmax (width 7680 vs 3840) always change pixel canvas dimensions
+        if not use_4khsbs or use_4kmax:
+            return True
+        # Only 3840x2160 -> 3840x2160 4khsbs without horizontal pillarbox can keep original 2D L5 top/bottom offsets
+        if orig_w != 3840 or orig_h != 2160 or is_imax:
+            return True
+        if detected_crop:
+            cw, ch, cx, cy = map(int, detected_crop.split(":"))
+            if cw != 3840 or cx != 0:
+                return True
+            expected_cy = ((2160 - ch) // 2) & ~1
+            if abs(cy - expected_cy) > 2:
+                return True
+        return False
 
     @staticmethod
     def build_mkvmerge_hdr_colour_args(hdr_meta):
@@ -1980,7 +2052,26 @@ class Cinema3DPipeline:
             "--colour-primaries", "0:9",
             "--colour-bits-per-channel", "0:10",
         ]
-        md = (hdr_meta or {}).get("mastering_display") or {}
+        meta = hdr_meta or {}
+        md = dict(meta.get("mastering_display") or {})
+        dv_prof = meta.get("dv_profile", 0)
+        is_ipt_src = (dv_prof in (5, 20) or "ipt" in str(meta.get("color_space", "")).lower() or bool(meta.get("is_mvhevc")))
+        if not md and is_ipt_src:
+            # Profile 5 / Profile 20 IPTPQc2 streams lack static HDR10 SEI -> use RPU Level6 / source_max_pq + Display P3 / D65 ST 2086 fallback
+            l6_max = float(meta.get("l6_max_mdl", 0.0) or 0.0)
+            l6_min = float(meta.get("l6_min_mdl", 0.0) or 0.0)
+            rpu_nits = float(meta.get("rpu_nits", 0.0) or 0.0)
+            if 100.0 <= l6_max <= 10000.0:
+                max_lum_val = f"{l6_max:.4f}"
+            else:
+                max_lum_val = "4000.0000" if rpu_nits > 1500.0 else "1000.0000"
+            min_lum_val = f"{l6_min:.6f}" if (0.0 < l6_min <= 1.0) else "0.000100"
+            md = {
+                "chroma": "0.68000,0.32000,0.26500,0.69000,0.15000,0.06000",
+                "white": "0.31270,0.32900",
+                "max_lum": max_lum_val,
+                "min_lum": min_lum_val,
+            }
         if md.get("chroma"):
             args.extend(["--chromaticity-coordinates", f"0:{md['chroma']}"])
         if md.get("white"):
@@ -1989,11 +2080,97 @@ class Cinema3DPipeline:
             args.extend(["--max-luminance", f"0:{md['max_lum']}"])
         if md.get("min_lum"):
             args.extend(["--min-luminance", f"0:{md['min_lum']}"])
-        if (hdr_meta or {}).get("max_cll", 0) > 0:
-            args.extend(["--max-content-light", f"0:{int(hdr_meta['max_cll'])}"])
-        if (hdr_meta or {}).get("max_fall", 0) > 0:
-            args.extend(["--max-frame-light", f"0:{int(hdr_meta['max_fall'])}"])
+        if meta.get("max_cll", 0) > 0:
+            args.extend(["--max-content-light", f"0:{int(meta['max_cll'])}"])
+        if meta.get("max_fall", 0) > 0:
+            args.extend(["--max-frame-light", f"0:{int(meta['max_fall'])}"])
         return args
+
+    def inspect_and_sync_dovi_rpu(self, hdr_meta, target_video_path=None):
+        if not (self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin)):
+            return
+        if not (os.path.isfile(self.temp_dovi_rpu) and os.path.getsize(self.temp_dovi_rpu) > 64):
+            return
+
+        # 1) Enrich HDR10 metadata (Level6 MaxCLL/MaxFALL/MDL & source_max_pq) from RPU frame 0 when absent in container
+        if hdr_meta is not None:
+            try:
+                f0_res = subprocess.run(
+                    [self.dovi_tool_bin, "info", "-i", self.temp_dovi_rpu, "-f", "0"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=15
+                )
+                f0_txt = f0_res.stdout or ""
+                if f0_txt:
+                    if float(hdr_meta.get("rpu_nits", 0.0) or 0.0) <= 0.0:
+                        m_pq = re.search(r'"source_max_pq"\s*:\s*(\d+)', f0_txt)
+                        if m_pq:
+                            nits_val = self.pq_12bit_to_nits(int(m_pq.group(1)))
+                            if 10.0 <= nits_val <= 10000.0:
+                                hdr_meta["rpu_nits"] = nits_val
+                    if int(hdr_meta.get("max_cll", 0) or 0) <= 0:
+                        m_cll = re.search(r'"max_content_light_level"\s*:\s*(\d+)', f0_txt)
+                        if m_cll and int(m_cll.group(1)) > 0:
+                            hdr_meta["max_cll"] = int(m_cll.group(1))
+                    if int(hdr_meta.get("max_fall", 0) or 0) <= 0:
+                        m_fall = re.search(r'"max_frame_average_light_level"\s*:\s*(\d+)', f0_txt)
+                        if m_fall and int(m_fall.group(1)) > 0:
+                            hdr_meta["max_fall"] = int(m_fall.group(1))
+                    if float(hdr_meta.get("l6_max_mdl", 0.0) or 0.0) <= 0.0:
+                        m_max_m = re.search(r'"max_display_mastering_luminance"\s*:\s*(\d+)', f0_txt)
+                        if m_max_m:
+                            v_max = float(m_max_m.group(1))
+                            if 100.0 <= v_max <= 10000.0:
+                                hdr_meta["l6_max_mdl"] = v_max
+                    if float(hdr_meta.get("l6_min_mdl", 0.0) or 0.0) <= 0.0:
+                        m_min_m = re.search(r'"min_display_mastering_luminance"\s*:\s*(\d+)', f0_txt)
+                        if m_min_m:
+                            v_min = int(m_min_m.group(1))
+                            if 1 <= v_min <= 10000:
+                                hdr_meta["l6_min_mdl"] = v_min / 10000.0
+            except Exception:
+                pass
+
+        # 2) Deduplicate dual-layer MV-HEVC RPUs (where both nuh_layer_id=0 and 1 carried UNSPEC62 -> 2x video frames)
+        if target_video_path and os.path.isfile(target_video_path):
+            try:
+                sum_res = subprocess.run(
+                    [self.dovi_tool_bin, "info", "-s", "-i", self.temp_dovi_rpu],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, timeout=20
+                )
+                sum_txt = (sum_res.stdout or "") + "\n" + (sum_res.stderr or "")
+                m_fr = re.search(r"Frames\s*:\s*(\d+)", sum_txt, re.IGNORECASE)
+                if m_fr:
+                    rpu_frames = int(m_fr.group(1))
+                    vid_frames = self.get_video_frame_count(target_video_path)
+                    tol = max(16, int(vid_frames * 0.003)) if vid_frames > 0 else 0
+                    if rpu_frames > 0 and vid_frames > 0 and abs(rpu_frames - 2 * vid_frames) <= tol:
+                        print(f" -> [HDR-DOVI] Dual-layer MV-HEVC RPU detected ({rpu_frames} RPUs vs {vid_frames} video frames) -> deduplicating 2x -> 1x...")
+                        with open(self.temp_rpu_edit_json, "w", encoding="utf-8") as jf:
+                            json.dump({"remove": [str(i) for i in range(1, rpu_frames, 2)]}, jf)
+                        if os.path.exists(self.temp_dovi_rpu_dedup):
+                            try:
+                                os.remove(self.temp_dovi_rpu_dedup)
+                            except Exception:
+                                pass
+                        ed_res = subprocess.run(
+                            [self.dovi_tool_bin, "editor", "-i", self.temp_dovi_rpu, "-j", self.temp_rpu_edit_json, "-o", self.temp_dovi_rpu_dedup],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL
+                        )
+                        if ed_res.returncode == 0 and os.path.isfile(self.temp_dovi_rpu_dedup) and os.path.getsize(self.temp_dovi_rpu_dedup) > 64:
+                            os.replace(self.temp_dovi_rpu_dedup, self.temp_dovi_rpu)
+                            print(f"    [OK] Deduplicated RPU to {rpu_frames // 2} frames (1:1 frame-synced).")
+                        else:
+                            print("    [WARN] RPU deduplication via dovi_tool editor failed -> keeping extracted RPU.")
+                        if os.path.exists(self.temp_rpu_edit_json):
+                            try:
+                                os.remove(self.temp_rpu_edit_json)
+                            except Exception:
+                                pass
+            except Exception as e:
+                print(f"    [WARN] RPU frame-sync check warning: {e}")
 
     def _pipe_hevc_to_metadata_tool(self, abs_input_video, tool_cmd, out_path, label):
         if os.path.exists(out_path):
@@ -2080,8 +2257,19 @@ class Cinema3DPipeline:
                 if not (os.path.isfile(self.temp_dovi_rpu) and os.path.getsize(self.temp_dovi_rpu) > 64):
                     dv_prof = hdr_meta.get("dv_profile", 0)
                     dv_compat = hdr_meta.get("dv_compat_id", -1)
-                    is_native_p81 = (dv_prof == 8 and dv_compat in (-1, 1))
+                    c_space = str(hdr_meta.get("color_space", "")).lower()
+                    is_mvhevc = bool(hdr_meta.get("is_mvhevc", False))
+                    is_native_p81 = (not is_mvhevc and dv_prof == 8 and dv_compat in (-1, 1))
+                    is_dv_p5 = (not is_mvhevc and (dv_prof == 5 or (dv_prof == 0 and "ipt" in c_space)))
+                    is_dv_p20 = (dv_prof == 20 or is_mvhevc)
                     plain_cmd = [self.dovi_tool_bin, "extract-rpu", "-", "-o", self.temp_dovi_rpu]
+
+                    def _build_mode_cmd(mode_str, use_crop):
+                        cmd = [self.dovi_tool_bin, "-m", str(mode_str)]
+                        if use_crop:
+                            cmd.append("-c")
+                        cmd.extend(["extract-rpu", "-", "-o", self.temp_dovi_rpu])
+                        return cmd
 
                     if is_native_p81 and not crop_active:
                         print(" -> [HDR-DOVI] Extracting native Dolby Vision Profile 8.1 RPU (bit-exact plain copy, no -m 2)...")
@@ -2093,20 +2281,51 @@ class Cinema3DPipeline:
                         if self._pipe_hevc_to_metadata_tool(abs_input_video, crop_cmd, self.temp_dovi_rpu, "dovi_tool"):
                             print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
                         else:
-                            print(" -> [HDR-DOVI] Retrying Profile 8.1 RPU via plain bit-exact extract (fallback without -c)...")
-                            if self._pipe_hevc_to_metadata_tool(abs_input_video, plain_cmd, self.temp_dovi_rpu, "dovi_tool"):
-                                print("    [OK] Dolby Vision Profile 8.1 RPU extracted (plain fallback).")
-                    else:
-                        dovi_cmd = [self.dovi_tool_bin, "-m", "2"]
+                            print(" -> [HDR-DOVI] Retrying Profile 8.1 RPU via -m 2 -c fallback...")
+                            if self._pipe_hevc_to_metadata_tool(abs_input_video, _build_mode_cmd("2", True), self.temp_dovi_rpu, "dovi_tool"):
+                                print("    [OK] Dolby Vision Profile 8.1 RPU extracted (-m 2 -c fallback).")
+                    elif is_dv_p5:
+                        crop_str = " (L5 active-area zeroed)" if crop_active else ""
+                        print(f" -> [HDR-DOVI] Converting Dolby Vision Profile 5 (IPTPQc2) -> Profile 8.1 (-m 3){crop_str}...")
+                        if self._pipe_hevc_to_metadata_tool(abs_input_video, _build_mode_cmd("3", crop_active), self.temp_dovi_rpu, "dovi_tool"):
+                            print("    [OK] Dolby Vision Profile 5 -> Profile 8.1 RPU extracted.")
+                        elif crop_active:
+                            print(" -> [HDR-DOVI] Retrying Profile 5 -> Profile 8.1 (-m 3) without -c...")
+                            if self._pipe_hevc_to_metadata_tool(abs_input_video, _build_mode_cmd("3", False), self.temp_dovi_rpu, "dovi_tool"):
+                                print("    [OK] Dolby Vision Profile 5 -> Profile 8.1 RPU extracted (without -c).")
+                    elif is_dv_p20:
+                        is_p20_ipt = (dv_compat in (-1, 0) or "ipt" in c_space)
+                        primary_mode, secondary_mode = ("3", "2") if is_p20_ipt else ("2", "3")
+                        crop_str = " (L5 active-area zeroed)" if crop_active else ""
+                        p_label = f"Profile {dv_prof or 20}" + (f".{dv_compat}" if dv_compat >= 0 else "")
+                        attempts = [(primary_mode, crop_active)]
                         if crop_active:
-                            dovi_cmd.append("-c")
-                        dovi_cmd.extend(["extract-rpu", "-", "-o", self.temp_dovi_rpu])
+                            attempts.append((primary_mode, False))
+                        attempts.append((secondary_mode, crop_active))
+                        if crop_active:
+                            attempts.append((secondary_mode, False))
+
+                        extracted_p20 = False
+                        for idx_att, (m_val, use_c) in enumerate(attempts):
+                            c_note = " + -c" if use_c else ""
+                            if idx_att == 0:
+                                print(f" -> [HDR-DOVI] Converting MV-HEVC {p_label} -> Profile 8.1 (-m {m_val}){crop_str}...")
+                            else:
+                                print(f" -> [HDR-DOVI] Retrying MV-HEVC {p_label} -> Profile 8.1 (-m {m_val}{c_note})...")
+                            if self._pipe_hevc_to_metadata_tool(abs_input_video, _build_mode_cmd(m_val, use_c), self.temp_dovi_rpu, "dovi_tool"):
+                                print(f"    [OK] MV-HEVC {p_label} -> Profile 8.1 RPU extracted (-m {m_val}{c_note}).")
+                                extracted_p20 = True
+                                break
+                        if not extracted_p20:
+                            print(" -> [HDR-INFO] MV-HEVC Profile 20 RPU conversion unavailable -> preserving clean 10-bit HDR10 PQ output.")
+                    else:
+                        dovi_cmd = _build_mode_cmd("2", crop_active)
                         prof_str = f"Profile {dv_prof or '?'} -> Profile 8.1"
                         crop_str = " (L5 active-area zeroed)" if crop_active else ""
                         print(f" -> [HDR-DOVI] Extracting Dolby Vision RPU ({prof_str}){crop_str}...")
                         if self._pipe_hevc_to_metadata_tool(abs_input_video, dovi_cmd, self.temp_dovi_rpu, "dovi_tool"):
                             print("    [OK] Dolby Vision Profile 8.1 RPU extracted.")
-                        elif dv_prof == 8:
+                        elif dv_prof == 8 and not crop_active:
                             print(" -> [HDR-DOVI] Retrying Profile 8 RPU via plain bit-exact extract (fallback without -m 2)...")
                             if self._pipe_hevc_to_metadata_tool(abs_input_video, plain_cmd, self.temp_dovi_rpu, "dovi_tool"):
                                 print("    [OK] Dolby Vision Profile 8.1 RPU extracted (plain fallback).")
@@ -2125,6 +2344,8 @@ class Cinema3DPipeline:
 
     def prepare_hdr_video_for_mux(self, hdr_meta, crop_active, abs_input_video):
         self.extract_hdr_dynamic_metadata(abs_input_video, hdr_meta, crop_active)
+        self.inspect_and_sync_dovi_rpu(hdr_meta, target_video_path=self.temp_silent_3d)
+
         has_rpu = os.path.isfile(self.temp_dovi_rpu) and os.path.getsize(self.temp_dovi_rpu) > 64
         has_h10p = os.path.isfile(self.temp_hdr10plus_json) and os.path.getsize(self.temp_hdr10plus_json) > 64
 
@@ -2295,6 +2516,8 @@ class Cinema3DPipeline:
             self.temp_iw3_runner,
             os.path.join(self.work_dir, "temp_iw3_var_runner.py"),
             self.temp_mvhevc_shader,
+            self.temp_dovi_rpu_dedup,
+            self.temp_rpu_edit_json,
             self.temp_raw_hevc,
             self.temp_hdr10p_hevc,
             self.temp_dovi_hevc,
@@ -2756,7 +2979,7 @@ class Cinema3DPipeline:
     def render_mvhevc_to_sbs(
         self, abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
         apply_denoise, final_crf, use_4kmax=False, use_4khsbs=False, rpu_nits=48.0, rpu_pq=1787,
-        shader_path_escaped=None, orig_fps=None, size_cap_plan=None
+        shader_path_escaped=None, orig_fps=None, size_cap_plan=None, hdr_active=False
     ):
         left_spec, right_spec, view_label = self.probe_mvhevc_views(abs_input_video)
         print(f" -> [MV-HEVC] Stereoscopic views detected via {view_label}")
@@ -2807,7 +3030,18 @@ class Cinema3DPipeline:
         sbs_label = "Half-SBS" if use_4khsbs else "Full-SBS"
 
         if is_hdr:
-            if rpu_nits <= 203.0 and shader_path_escaped:
+            if hdr_active:
+                if rpu_nits <= 203.0:
+                    print(f" -> [MV-HEVC HDR3D WARN] Cinema master detected (source_max_pq={rpu_pq}, {rpu_nits:.1f} nits <= 203 nits)!")
+                    print("    Preserving exact PQ luminance to match Dolby Vision RPU (note: HDR10 fallback will look dim; SDR without 'hdr3d' is usually better for 48-nit masters).")
+                else:
+                    print(f" -> [MV-HEVC HDR3D] True HDR master ({rpu_nits:.0f} nits) -> libplacebo Profile 20 -> 10-bit BT.2020 PQ (HDR10/DV8.1)")
+                eye_pl = (
+                    f"libplacebo={crop_opts_pl}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
+                    "format=yuv420p10le:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv:"
+                    "tonemapping=clip:gamut_mode=relative:deband=0:apply_dolbyvision=1"
+                )
+            elif rpu_nits <= 203.0 and shader_path_escaped:
                 linear_gain = 203.0 / max(10.0, rpu_nits)
                 print(f" -> [MV-HEVC RPU] source_max_pq={rpu_pq} ({rpu_nits:.1f} nits) -> 32-bit linear shader ({linear_gain:.3f}x -> 203 nits)")
                 eye_pl = (
@@ -2824,7 +3058,8 @@ class Cinema3DPipeline:
                     "tonemapping=bt.2390:peak_detect=1:gamut_mode=relative:deband=1:apply_dolbyvision=1"
                 )
 
-            print(f" -> [VULKAN] Rendering dual-eye L/R ({target_w}x{target_h}/eye{pad_note}) + hstack -> {sbs_out_w}x{sbs_out_h} {sbs_label}...")
+            hdr_tag_str = " [HDR10/DV8.1]" if hdr_active else ""
+            print(f" -> [VULKAN] Rendering dual-eye L/R ({target_w}x{target_h}/eye{pad_note}) + hstack -> {sbs_out_w}x{sbs_out_h} {sbs_label}{hdr_tag_str}...")
             fc_graph = f"[{left_spec}]{eye_pl}{eye_pad_post}[l];[{right_spec}]{eye_pl}{eye_pad_post}[r];[l][r]hstack=inputs=2{denoise_post},setsar=1[vout]"
             hw_args = ["-init_hw_device", f"vulkan=vk:{vk_idx}", "-filter_hw_device", "vk"]
         else:
@@ -2887,13 +3122,19 @@ class Cinema3DPipeline:
                 "-maxrate", "60000k", "-bufsize", "120000k", "-refs", "4", "-g", gop_2s
             ]
 
+        mv_bsf = "filter_units=remove_types=62|63" if hdr_active else "filter_units=remove_types=39|40"
+        mv_color_args = (
+            ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", "-color_range", "tv"]
+            if hdr_active
+            else ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"]
+        )
         mv_cmd = (
             [self.ffmpeg_bin, "-y", "-nostdin", "-hide_banner", "-v", "warning", "-stats"]
             + hw_args
             + [
                 "-threads", "0", "-apply_cropping", "codec", "-i", abs_input_video,
                 "-filter_complex", fc_graph, "-map", "[vout]",
-                "-map_metadata", "-1", "-bsf:v", "filter_units=remove_types=39|40",
+                "-map_metadata", "-1", "-bsf:v", mv_bsf,
                 "-c:v", "hevc_nvenc", "-profile:v", "main10",
             ]
             + nvenc_tier_args
@@ -2902,10 +3143,8 @@ class Cinema3DPipeline:
                 "-rc-lookahead", lookahead, "-b_ref_mode", "middle", "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
             ]
             + nvenc_rate_args
-            + [
-                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
-                "-fps_mode", "passthrough", "-an", "-sn", self.temp_silent_3d
-            ]
+            + mv_color_args
+            + ["-fps_mode", "passthrough", "-an", "-sn", self.temp_silent_3d]
         )
         try:
             subprocess.run(mv_cmd, check=True, stdin=subprocess.DEVNULL)
@@ -2926,7 +3165,7 @@ class Cinema3DPipeline:
     def process_single_movie(
         self, abs_input_video, abs_output_file, apply_denoise, prep_crf, final_crf,
         divergence, depth_model, resolution, apply_crop, is_imax, force_var, force_mvhevc,
-        use_4kmax, use_4khsbs, use_hdr, batch_size
+        use_4kmax, use_4khsbs, use_hdr, batch_size, explicit_hdr_tag=False
     ):
         if self.vulkan_gpu_idx is None:
             self.vulkan_gpu_idx, _ = self.detect_nvidia_vulkan_index()
@@ -2941,22 +3180,48 @@ class Cinema3DPipeline:
         is_4k, is_hdr, needs_recode, detected_mvhevc = self.analyze_video(abs_input_video)
         is_mvhevc_mode = bool(force_mvhevc or detected_mvhevc)
 
+        rpu_nits, rpu_pq = 48.0, 1787
+        if is_mvhevc_mode and is_hdr:
+            rpu_nits, rpu_pq = self.get_mvhevc_rpu_nits(abs_input_video, orig_dur)
+
         hdr_meta = None
         hdr_active = False
+        is_dv_p5 = False
         if use_hdr:
-            if is_mvhevc_mode:
-                print(" -> [HDR-INFO] 'hdr3d' ignored on MV-HEVC Profile 20 3D stream -> using reference 32-bit linear-light BT.709 pipeline.")
-            elif not is_hdr:
+            if not is_hdr:
                 print(" -> [HDR-INFO] 'hdr3d' ignored: source is already SDR -> using standard BT.709 SDR pipeline.")
+            elif is_mvhevc_mode and rpu_nits <= 203.0 and not explicit_hdr_tag:
+                print(
+                    f" -> [MV-HEVC SAFEGUARD] {rpu_nits:.1f}-nit cinema master (<= 203 nits) detected under 'default_hdr': true.\n"
+                    "    Routing automatically to reference 203-nit 32-bit linear SDR shader so playback isn't 4x too dim "
+                    "(add explicit 'hdr3d' filename tag to force PQ/DV8.1)."
+                )
             else:
                 hdr_meta = self.analyze_hdr_metadata(abs_input_video)
+                hdr_meta["is_mvhevc"] = is_mvhevc_mode
+                if is_mvhevc_mode:
+                    hdr_meta["rpu_nits"] = rpu_nits
                 dv_prof = hdr_meta.get("dv_profile", 0)
                 c_space = hdr_meta.get("color_space", "")
-                if dv_prof == 5 or "ipt" in c_space:
-                    print(" -> [HDR-SAFEGUARD] Dolby Vision Profile 5 (proprietary IPT-PQ-C2 without HDR10 base layer) detected!")
-                    print("    Falling back cleanly to libplacebo BT.709 SDR tonemapping to prevent color corruption.")
+                is_dv_p5 = (not is_mvhevc_mode) and (dv_prof == 5 or "ipt" in c_space)
+                hdr_active = True
+
+                if is_mvhevc_mode:
+                    hdr_desc_parts = ["MV-HEVC Dual-Eye -> 10-bit BT.2020 PQ (libplacebo)"]
+                    if hdr_meta.get("has_dovi_rpu") or dv_prof == 20:
+                        if self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin):
+                            hdr_desc_parts.append(f"Dolby Vision P{dv_prof or 20} -> Profile 8.1")
+                        else:
+                            hdr_desc_parts.append("DoVi P20 RPU present (dovi_tool missing -> HDR10 fallback)")
+                    print(f" -> [HDR3D] Native MV-HEVC HDR mode active: {' + '.join(hdr_desc_parts)}")
+                elif is_dv_p5:
+                    hdr_desc_parts = ["DV Profile 5 (IPTPQc2) -> 10-bit BT.2020 PQ (libplacebo)"]
+                    if self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin):
+                        hdr_desc_parts.append("Dolby Vision P5 -> Profile 8.1 (-m 3)")
+                    else:
+                        hdr_desc_parts.append("dovi_tool missing -> static HDR10 output")
+                    print(f" -> [HDR3D] Dolby Vision Profile 5 conversion active: {' + '.join(hdr_desc_parts)}")
                 else:
-                    hdr_active = True
                     hdr_desc_parts = ["10-bit BT.2020 PQ (HDR10)"]
                     if hdr_meta.get("has_dovi_rpu"):
                         if self.dovi_tool_bin and os.path.isfile(self.dovi_tool_bin):
@@ -2996,26 +3261,27 @@ class Cinema3DPipeline:
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
             "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "4khsbs": use_4khsbs,
-            "hdr": hdr_active, "grain": apply_denoise, "ver": 29
+            "hdr": hdr_active, "grain": apply_denoise, "ver": 31
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
             "cap_target_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
             "cap_maxrate_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
-            "4khsbs": use_4khsbs, "hdr": hdr_active, "ver": 29
+            "4khsbs": use_4khsbs, "hdr": hdr_active, "ver": 31
         }
         if use_4khsbs:
             current_render_sig["pad_169"] = True
 
-        same_prep, same_render, saved_detected_var, saved_crop_active = False, False, False, bool(use_4khsbs or is_imax)
+        default_crop_l5 = bool(not use_4khsbs or use_4kmax or is_imax)
+        same_prep, same_render, saved_detected_var, saved_crop_active = False, False, False, default_crop_l5
         if os.path.exists(self.temp_state_file):
             try:
                 with open(self.temp_state_file, "r", encoding="utf-8") as f:
                     saved_state = json.load(f)
                 if saved_state.get("title") == clean_movie_title:
                     saved_detected_var = bool(saved_state.get("detected_var", False))
-                    saved_crop_active = bool(saved_state.get("crop_active", saved_crop_active))
+                    saved_crop_active = bool(saved_state.get("crop_active", default_crop_l5))
                     if saved_state.get("prep_sig") == current_prep_sig:
                         same_prep = True
                         if saved_state.get("render_sig") == current_render_sig:
@@ -3061,7 +3327,7 @@ class Cinema3DPipeline:
                 pass
 
         is_var_imax = bool(force_var or ((resume_preprocessing or resume_3d_rendering) and saved_detected_var))
-        crop_active_for_hdr = bool(saved_crop_active if (resume_preprocessing or resume_3d_rendering) else (use_4khsbs or is_imax))
+        crop_active_for_hdr = bool(saved_crop_active if (resume_preprocessing or resume_3d_rendering) else default_crop_l5)
         _save_state(is_var_imax, crop_active_for_hdr)
         source_for_rendering = abs_input_video
 
@@ -3072,23 +3338,27 @@ class Cinema3DPipeline:
             if is_mvhevc_mode:
                 orig_w, orig_h = self.get_video_dimensions(abs_input_video)
                 print(f" -> MV-HEVC 3D source detected: {orig_w}x{orig_h} | HDR/DoVi: {is_hdr} | Output: {out_mode_label}")
-                rpu_nits, rpu_pq, mv_shader_esc = 48.0, 1787, None
-                if is_hdr:
-                    rpu_nits, rpu_pq = self.get_mvhevc_rpu_nits(abs_input_video, orig_dur)
-                    if rpu_nits <= 203.0:
-                        mv_shader_esc = self.write_mvhevc_linear_shader(203.0 / max(10.0, rpu_nits))
+                mv_shader_esc = None
+                if is_hdr and rpu_nits <= 203.0:
+                    mv_shader_esc = self.write_mvhevc_linear_shader(203.0 / max(10.0, rpu_nits))
 
                 detected_crop = None
                 if apply_crop or force_var:
                     detected_crop, is_imax, is_var_imax, orig_w, orig_h = self.detect_smart_crop(
                         abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var, probe_shader_escaped=mv_shader_esc
                     )
-                _save_state(is_var_imax, False)
+                crop_active_for_hdr = self._should_zero_dovi_l5(use_4khsbs, use_4kmax, orig_w, orig_h, detected_crop, is_imax)
+                _save_state(is_var_imax, crop_active_for_hdr)
+
+                if hdr_active:
+                    self.extract_hdr_dynamic_metadata(abs_input_video, hdr_meta, crop_active_for_hdr)
+
                 print(f"\n[2/4] Starting direct MV-HEVC -> {out_mode_label} GPU conversion (skipping AI depth)...")
                 if not self.render_mvhevc_to_sbs(
                     abs_input_video, orig_w, orig_h, is_hdr, detected_crop, is_imax, is_var_imax,
                     apply_denoise, eff_crf, use_4kmax=use_4kmax, use_4khsbs=use_4khsbs, rpu_nits=rpu_nits,
-                    rpu_pq=rpu_pq, shader_path_escaped=mv_shader_esc, orig_fps=orig_fps, size_cap_plan=size_cap_plan
+                    rpu_pq=rpu_pq, shader_path_escaped=mv_shader_esc, orig_fps=orig_fps, size_cap_plan=size_cap_plan,
+                    hdr_active=hdr_active
                 ):
                     return False
             else:
@@ -3102,16 +3372,11 @@ class Cinema3DPipeline:
                         detected_crop, is_imax, is_var_imax, orig_w, orig_h = self.detect_smart_crop(
                             abs_input_video, orig_w, orig_h, orig_dur, is_4k, is_hdr, is_imax, force_var
                         )
-                    if detected_crop:
-                        _cw, _ch, _cx, _cy = map(int, detected_crop.split(":"))
-                        _restores_exact_l5 = (use_4khsbs and orig_w == 3840 and orig_h == 2160 and _cw == 3840 and _cx == 0)
-                        crop_active_for_hdr = not _restores_exact_l5
-                    else:
-                        crop_active_for_hdr = bool(is_imax and not is_var_imax)
+                    crop_active_for_hdr = self._should_zero_dovi_l5(use_4khsbs, use_4kmax, orig_w, orig_h, detected_crop, is_imax)
                     _save_state(is_var_imax, crop_active_for_hdr)
 
                     needs_scale = (is_4k and not is_4k_eye_input) or (is_4k_eye_input and ((orig_w < 3840 and orig_h < 2160) or orig_w > 3840 or orig_h > 2160))
-                    needs_hdr_xform = is_hdr and (not hdr_active or (hdr_meta or {}).get("color_trc") == "arib-std-b67")
+                    needs_hdr_xform = is_hdr and (not hdr_active or is_dv_p5 or (hdr_meta or {}).get("color_trc") == "arib-std-b67")
                     needs_preprocessing = needs_scale or needs_hdr_xform or needs_recode or apply_denoise or (is_imax and not is_var_imax) or bool(detected_crop)
 
                 if hdr_active:
@@ -3134,6 +3399,7 @@ class Cinema3DPipeline:
 
                         is_pure_hdr_crop = (
                             hdr_active
+                            and not is_dv_p5
                             and act_w == target_w
                             and act_h == target_h
                             and (hdr_meta or {}).get("color_trc") != "arib-std-b67"
@@ -3155,11 +3421,15 @@ class Cinema3DPipeline:
                         elif hdr_active:
                             need_vulkan_prep = True
                             placebo_fmt = "yuv420p10le" if apply_denoise else "p010le"
-                            print(f"    Starting GPU 10-bit HDR10 PQ scaling pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo linear ewa_lanczos -> {target_w}x{target_h})...")
+                            apply_dv_flag = "1" if is_dv_p5 else "0"
+                            if is_dv_p5:
+                                print(f"    Starting GPU Dolby Vision Profile 5 (IPTPQc2) -> 10-bit BT.2020 PQ pipeline (vk:{self.vulkan_gpu_idx} + libplacebo linear ewa_lanczos -> {target_w}x{target_h})...")
+                            else:
+                                print(f"    Starting GPU 10-bit HDR10 PQ scaling pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo linear ewa_lanczos -> {target_w}x{target_h})...")
                             vf_filters.append(
                                 f"libplacebo={crop_opts}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
                                 f"format={placebo_fmt}:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:"
-                                "range=tv:tonemapping=clip:gamut_mode=relative:deband=0:apply_dolbyvision=0"
+                                f"range=tv:tonemapping=clip:gamut_mode=relative:deband=0:apply_dolbyvision={apply_dv_flag}"
                             )
                             vf_filters.append("setsar=1")
                             prep_bsf = "filter_units=remove_types=62|63"
@@ -3195,9 +3465,10 @@ class Cinema3DPipeline:
                         if apply_denoise:
                             vf_filters.append("hqdn3d=2:1.5:3:2.25")
 
+                        use_cuda_decode = (not needs_recode) and (not is_dv_p5)
                         hw_args = (
                             (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if need_vulkan_prep else [])
-                            + (["-hwaccel", "cuda"] if not needs_recode else [])
+                            + (["-hwaccel", "cuda"] if use_cuda_decode else ["-threads", "0"])
                         )
                         prep_preset = "p5" if is_4k_eye_input else "p7"
                         prep_mp = "qres" if is_4k_eye_input else "fullres"
@@ -3225,12 +3496,31 @@ class Cinema3DPipeline:
                         try:
                             subprocess.run(prep_cmd, check=True, stdin=subprocess.DEVNULL)
                         except subprocess.CalledProcessError:
-                            if os.path.exists(self.preprocessed_video):
+                            if use_cuda_decode and "-hwaccel" in prep_cmd:
+                                print("    [WARN] FFmpeg Step 1 failed with -hwaccel cuda -> retrying cleanly with CPU decode + GPU libplacebo/NVENC...")
+                                if os.path.exists(self.preprocessed_video):
+                                    try:
+                                        os.remove(self.preprocessed_video)
+                                    except Exception:
+                                        pass
+                                idx_hw = prep_cmd.index("-hwaccel")
+                                retry_prep = prep_cmd[:idx_hw] + ["-threads", "0"] + prep_cmd[idx_hw + 2:]
                                 try:
-                                    os.remove(self.preprocessed_video)
-                                except Exception:
-                                    pass
-                            return False
+                                    subprocess.run(retry_prep, check=True, stdin=subprocess.DEVNULL)
+                                except subprocess.CalledProcessError:
+                                    if os.path.exists(self.preprocessed_video):
+                                        try:
+                                            os.remove(self.preprocessed_video)
+                                        except Exception:
+                                            pass
+                                    return False
+                            else:
+                                if os.path.exists(self.preprocessed_video):
+                                    try:
+                                        os.remove(self.preprocessed_video)
+                                    except Exception:
+                                        pass
+                                return False
                 else:
                     mode_str = "10-bit HDR10 PQ" if hdr_active else "SDR"
                     print(f" -> Native {mode_str} resolution matches target. Bypassing Step 1 re-encoding.")
@@ -3407,7 +3697,6 @@ class Cinema3DPipeline:
                         os.remove(abs_output_file)
                     except Exception:
                         pass
-                # Only retry mkvmerge on immediate exit errors (not on TrueHD stalls, which would stall a second time)
                 if not stalled and orig_fps:
                     drop_subs_retry = not strip_orig_subs
                     extra_note = " & dropping original subtitles" if drop_subs_retry else ""
@@ -3557,6 +3846,7 @@ class Cinema3DPipeline:
                 use_4kmax = self.default_4kmax
                 use_4khsbs = False if use_4kmax else self.default_4khsbs
                 use_hdr = self.default_hdr
+                explicit_hdr_tag = False
                 prep_crf, use_crf, use_divergence = self.prep_crf, self.final_crf, self.divergence
                 use_model, use_resolution, use_batch = self.depth_model, self.resolution, self.batch_size
 
@@ -3576,11 +3866,13 @@ class Cinema3DPipeline:
                     base_name = self.remove_tag_cleanly(base_name, "4kmax")
                 if re.search(r"(?i)(?<![A-Za-z0-9])(hdr3d|keephdr)(?![A-Za-z0-9])", base_name):
                     use_hdr = True
+                    explicit_hdr_tag = True
                     print("[TAG] 'hdr3d' -> Native 10-bit HDR10 / Dolby Vision 8.1 / HDR10+ 3D output enabled")
                     base_name = self.remove_tag_cleanly(base_name, "hdr3d")
                     base_name = self.remove_tag_cleanly(base_name, "keephdr")
                 if re.search(r"(?i)(?<![A-Za-z0-9])sdr(?![A-Za-z0-9])", base_name):
                     use_hdr = False
+                    explicit_hdr_tag = False
                     print("[TAG] 'sdr' -> Forcing 10-bit BT.709 SDR tonemapping")
                     base_name = self.remove_tag_cleanly(base_name, "sdr")
                 if re.search(r"(?i)(?<![A-Za-z0-9])nocrop(?![A-Za-z0-9])", base_name):
@@ -3621,7 +3913,8 @@ class Cinema3DPipeline:
                 success = self.process_single_movie(
                     input_video_c, output_video_staged, use_denoise, prep_crf, use_crf,
                     use_divergence, use_model, use_resolution, use_crop, use_imax, use_var,
-                    use_mvhevc, use_4kmax, use_4khsbs, use_hdr, use_batch
+                    use_mvhevc, use_4kmax, use_4khsbs, use_hdr, use_batch,
+                    explicit_hdr_tag=explicit_hdr_tag
                 )
 
                 if success and os.path.exists(output_video_staged):
