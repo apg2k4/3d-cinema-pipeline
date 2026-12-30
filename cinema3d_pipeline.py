@@ -1,3 +1,4 @@
+# === START TEIL 1 VON 2 ===
 import argparse
 import glob
 import json
@@ -541,7 +542,6 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                 opts.pop(k, None)
             opts["rc"] = "vbr"
             if _cap_target_kbps > 0:
-                # Target-Bitrate VBR: consistently fills up to target size & avoids dark-scene CQ starvation
                 opts["b"] = str(_cap_target_kbps * 1000)
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
@@ -550,7 +550,6 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                     f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, lookahead={_nvenc_lookahead}"
                 )
             else:
-                # Uncapped 1080p Full-SBS / 4khsbs / 4kmax: AQ-assisted Capped-CQ VBR with decoder-safe VBV ceiling
                 opts["cq"] = _nvenc_cq
                 opts["b"] = "0"
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
@@ -1208,7 +1207,7 @@ class Cinema3DPipeline:
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL
-                        )
+                )
             else:
                 proc.kill()
             t_out.join(timeout=3)
@@ -1460,16 +1459,11 @@ class Cinema3DPipeline:
             return None
 
         non_video_bytes = self.estimate_non_video_size_bytes(file_path, orig_dur)
-        # Decimal GB (1e9) with 2.5% container/VBV safety margin aims for ~97.5-99% of cap_gb
-        # (e.g. ~48.8-49.5 GB for cap_gb=50) without ever overshooting strict 50 GB upload limits.
         cap_bytes_safe = cap_gb * 1_000_000_000.0 * 0.975
         min_video_bytes = max(250_000_000.0, cap_gb * 1_000_000_000.0 * 0.35)
         video_budget_bytes = max(min_video_bytes, cap_bytes_safe - non_video_bytes)
 
         hard_max_kbps = 80000 if use_4kmax else 60000
-        # Target-Bitrate VBR (rc=vbr, b=target, maxrate=target*1.35, no cq):
-        # Consistently fills up to the target file size so dark scenes never starve of bitrate,
-        # while still letting complex/grainy scenes burst +35% above average (unlike flat CBR).
         target_kbps = int((video_budget_bytes * 8.0) / (orig_dur * 1000.0))
         target_kbps = max(4000, min(hard_max_kbps, target_kbps))
         maxrate_kbps = max(target_kbps, min(hard_max_kbps, int(round(target_kbps * 1.35))))
@@ -1587,8 +1581,9 @@ class Cinema3DPipeline:
         c1, c2, c3 = 3424.0 / 4096.0, (2413.0 / 4096.0) * 32.0, (2392.0 / 4096.0) * 32.0
         p = e ** (1.0 / m2)
         return 10000.0 * ((max(p - c1, 0.0) / max(c2 - c3 * p, 1e-9)) ** (1.0 / m1))
-
-def get_mvhevc_rpu_nits(self, file_path, orig_dur):
+# === ENDE TEIL 1 VON 2 (HIER DIREKT TEIL 2 DARUNTER EINFÜGEN) ===
+# === START TEIL 2 VON 2 ===
+    def get_mvhevc_rpu_nits(self, file_path, orig_dur):
         seek_t = min(120.0, max(5.0, orig_dur * 0.10)) if orig_dur > 10 else 0.0
         cmd = [
             self.ffprobe_bin, "-hide_banner", "-v", "warning", "-select_streams", "V:0",
@@ -2105,9 +2100,6 @@ def get_mvhevc_rpu_nits(self, file_path, orig_dur):
         target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
 
         if use_4khsbs:
-            # 4K Half-SBS: halve width per eye while preserving full 4K vertical resolution,
-            # and always pad to exact 16:9 (1920x2160/eye -> 3840x2160 Half-SBS) so AR glasses & 4K 3D TVs
-            # never stretch cropped 2.39:1 / 2.00:1 / 1.85:1 / 4:3 frames.
             target_w = max(4, int(round((full_eye_w / 2.0) / 4.0)) * 4)
             pad_eye_max_w = max_eye_w // 2
             pad_w = pad_eye_max_w if target_w < pad_eye_max_w else target_w
@@ -2486,14 +2478,11 @@ def get_mvhevc_rpu_nits(self, file_path, orig_dur):
 
                 src_w, src_h = self.get_video_dimensions(source_for_rendering)
                 src_ar = (src_w / float(src_h)) if src_h > 0 else (16.0 / 9.0)
-                # Always restore 16:9 letterbox/pillarbox in 4khsbs mode after clean bar-free 3D inference
-                # so AR glasses & 4K 3D TVs never stretch cropped movies vertically; keep pillarbox-only for 1080p/4kmax.
                 use_pad_169 = (
                     (use_4khsbs and src_h > 0 and abs(src_ar - (16.0 / 9.0)) > 0.01)
                     or (not is_var_imax and src_h > 0 and src_ar < 1.75)
                 )
 
-                # VRAM-aware batch sizing + full CPU decode workers to prevent GPU starvation in 4K modes
                 eff_workers = self.max_workers
                 if is_4k_eye_input:
                     if is_vda_family:
@@ -2534,7 +2523,6 @@ def get_mvhevc_rpu_nits(self, file_path, orig_dur):
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "80000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "160000"
                 else:
-                    # Both standard 1080p Full-SBS and 4khsbs receive AQ + B-Pyramid + L5.1 60 Mbps VBV protection
                     iw3_env["IW3_CAP_TARGET_KBPS"] = "0"
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "60000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "120000"
@@ -2577,9 +2565,7 @@ def get_mvhevc_rpu_nits(self, file_path, orig_dur):
 
         print("\n[3/4] Preparing 3D subtitles & muxing final MKV...")
         w, h = self.get_video_dimensions(self.temp_silent_3d)
-        # Full-SBS 1080p doubles display height for 3FX players; both 4kmax and 4khsbs use native w x h
         d_width, d_height = (w, h) if (use_4kmax or use_4khsbs) else (w, h * 2)
-        # 4khsbs stretches each 1920-wide half 2x horizontally on playback -> needs ScaleX=50 (native_aspect=False)
         sub_mkv_args, strip_orig_subs = self.prepare_3d_subtitles(abs_input_video, d_width, d_height, native_aspect=use_4kmax)
 
         def _build_mux_cmd(drop_input_subs=False, fix_bitstream=True):
@@ -2876,3 +2862,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+# === ENDE TEIL 2 VON 2 ===
