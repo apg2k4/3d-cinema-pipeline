@@ -14,7 +14,9 @@
     "mkvextract_bin": "C:\\Program Files\\MKVToolNix\\mkvextract.exe",
     "mkvpropedit_bin": "C:\\Program Files\\MKVToolNix\\mkvpropedit.exe",
     "subtitle_edit_dir": "C:\\AI3D\\SubtitleEdit",
-    "auto_download_subtitle_edit": true
+    "auto_download_subtitle_edit": true,
+    "dovi_tool_bin": "",
+    "hdr10plus_tool_bin": ""
   },
   "encoding": {
     "output_suffix": "3FX",
@@ -34,7 +36,8 @@
     "vda_resolution": "448",
     "vda_batch_size": "2",
     "default_4khsbs": false,
-    "default_4kmax": false
+    "default_4kmax": false,
+    "default_hdr": false
   },
   "subtitles": [
     {
