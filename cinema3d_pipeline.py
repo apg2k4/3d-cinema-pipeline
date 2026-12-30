@@ -234,7 +234,7 @@ def run_interactive_setup(config_path):
                 ask_text("Short-movie threshold in minutes (e.g. 120 = 2 hours)", str(max_size_short_minutes)), 120.0
             ))
 
-    batch_size = ask_text("iw3 batch size (use 2 for 8-10 GB VRAM, 4 for 12+ GB VRAM)", str(ex_enc.get("batch_size", rec_batch)))
+    batch_size = ask_text("iw3 batch size (use 2 for 8-10 GB VRAM, 4-6 for 16+ GB VRAM)", str(ex_enc.get("batch_size", rec_batch)))
     divergence = ask_text("Default 3D stereo divergence", str(ex_enc.get("divergence", "1.5")))
     output_suffix = ask_text("Output filename suffix", str(ex_enc.get("output_suffix", "3FX")))
 
@@ -364,7 +364,7 @@ def load_config(config_path):
 #      Gives SDR-trained AI depth models (Any_V3 / VDA_*) contrast-rich sRGB input
 #      while apply_divergence warps the untouched 10-bit BT.2020 PQ HDR frames!
 #   2) Optional Variable Aspect Ratio (VAR / IMAX) bar-neutralization hook
-#   3) AQ + B-Pyramid VBR encoder hook across all profiles
+#   3) AQ + 3-Frame B-Pyramid + HQ Tune VBR encoder hook across all profiles
 # =========================================================
 IW3_RUNNER_CODE = r'''import os, sys, collections, threading, inspect
 if os.getcwd() not in sys.path:
@@ -624,6 +624,11 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                 cfg.options = {}
             if isinstance(cfg.options, dict):
                 opts = cfg.options
+        if hasattr(cfg, "max_b_frames"):
+            try:
+                cfg.max_b_frames = 3
+            except Exception:
+                pass
         if isinstance(opts, dict):
             for k in ("crf", "qp", "cq", "cqp", "b:v", "b", "bitrate", "rc"):
                 opts.pop(k, None)
@@ -633,8 +638,8 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
                 hook_msg = (
-                    f" -> [VBR-HOOK] iw3 Target-Bitrate VBR + AQ active: b={_cap_target_kbps}k, "
-                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, lookahead={_nvenc_lookahead}"
+                    f" -> [VBR-HOOK] iw3 Target-Bitrate VBR + AQ + B-Pyramid active: b={_cap_target_kbps}k, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, bf=3, lookahead={_nvenc_lookahead}"
                 )
             else:
                 opts["cq"] = _nvenc_cq
@@ -642,9 +647,11 @@ if _cap_target_kbps > 0 or _cap_maxrate_kbps > 0:
                 opts["maxrate"] = str(_eff_maxrate_kbps * 1000)
                 opts["bufsize"] = str(_cap_bufsize_kbps * 1000)
                 hook_msg = (
-                    f" -> [VBR-HOOK] iw3 Capped-CQ VBR + AQ active: cq={_nvenc_cq}, b=0, "
-                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, lookahead={_nvenc_lookahead}"
+                    f" -> [VBR-HOOK] iw3 Capped-CQ VBR + AQ + B-Pyramid active: cq={_nvenc_cq}, b=0, "
+                    f"maxrate={_eff_maxrate_kbps}k, bufsize={_cap_bufsize_kbps}k, bf=3, lookahead={_nvenc_lookahead}"
                 )
+            opts["tune"] = "hq"
+            opts["bf"] = "3"
             opts["multipass"] = _multipass_mode
             opts["b_ref_mode"] = "middle"
             opts["rc-lookahead"] = _nvenc_lookahead
@@ -791,15 +798,19 @@ class Cinema3DPipeline:
         self.temp_hdr10p_hevc = os.path.join(self.work_dir, "temp_hdr10p_3d.hevc")
         self.temp_dovi_hevc = os.path.join(self.work_dir, "temp_dovi_3d.hevc")
         self.temp_hdr_vui_mkv = os.path.join(self.work_dir, "temp_silent_3d_hdr_vui.mkv")
+        self.pending_transfers_file = os.path.join(self.work_dir, "temp_pending_transfers.json")
 
         self.vulkan_gpu_idx = None
         self.detected_vram_gb = 16.0
         self.iw3_has_hwaccel = False
         self.iw3_has_disable_offload = False
         self.iw3_has_bt2020_pq = False
+        self.iw3_has_auto_cs = False
         self._iw3_caps_probed = False
         self.failed_files = set()
+        self.null_header_counts = {}
         self.active_transfer_thread = None
+        self._transfer_lock = threading.Lock()
         self._last_sub_tracks = []
 
     # =========================================================
@@ -943,6 +954,7 @@ class Cinema3DPipeline:
             self.iw3_has_hwaccel = "--hwaccel" in help_txt
             self.iw3_has_disable_offload = "--disable-frame-offload" in help_txt
             self.iw3_has_bt2020_pq = "bt2020-pq-tv" in help_txt
+            self.iw3_has_auto_cs = bool(re.search(r"--colorspace\b.*?\bauto\b", help_txt, re.DOTALL))
         except Exception:
             pass
         return self.iw3_has_hwaccel, self.iw3_has_disable_offload
@@ -1089,6 +1101,8 @@ class Cinema3DPipeline:
                 caps.append("--disable-frame-offload")
             if self.iw3_has_bt2020_pq:
                 caps.append("bt2020-pq-tv")
+            elif self.iw3_has_auto_cs:
+                caps.append("colorspace:auto")
             if caps:
                 _report("ok", "iw3 GPU capabilities", ", ".join(caps))
             else:
@@ -1253,7 +1267,7 @@ class Cinema3DPipeline:
             return False, True, f"timed out after {timeout_sec}s"
 
     @staticmethod
-    def run_mkvmerge_with_watchdog(cmd, out_path, stall_timeout_sec=90):
+    def run_mkvmerge_with_watchdog(cmd, out_path, stall_timeout_sec=60):
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1327,7 +1341,7 @@ class Cinema3DPipeline:
                     if last_pct_printed[0] >= 0:
                         print()
                     gb_done = max(0, last_size) / (1024 ** 3)
-                    print(f"    [WARN] mkvmerge stalled (no file growth for {stall_timeout_sec}s at {gb_done:.2f} GB) -> terminating...")
+                    print(f"    [WARN] mkvmerge stalled (no file growth for {stall_timeout_sec}s at {gb_done:.2f} GB) -> switching directly to fallback...")
                     if os.name == "nt":
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -1367,12 +1381,36 @@ class Cinema3DPipeline:
 
         return proc.returncode, False, output_lines
 
+    def wrap_raw_hevc_hdr_to_mkv(self, raw_hevc_path, orig_fps, hdr_mkv_colour_args):
+        print(" -> [HDR-WRAP] Wrapping raw Dolby Vision / HDR10 .hevc into Video-Only MKV via mkvmerge (preserves dvcC/dvvC & SMPTE ST 2086)...")
+        if os.path.exists(self.temp_hdr_vui_mkv):
+            try:
+                os.remove(self.temp_hdr_vui_mkv)
+            except Exception:
+                pass
+        wrap_cmd = [self.mkvmerge_bin, "-o", self.temp_hdr_vui_mkv]
+        if orig_fps:
+            wrap_cmd.extend(["--default-duration", f"0:{orig_fps}p"])
+        if hdr_mkv_colour_args:
+            wrap_cmd.extend(hdr_mkv_colour_args)
+        wrap_cmd.append(raw_hevc_path)
+        rc, stalled, _ = self.run_mkvmerge_with_watchdog(wrap_cmd, self.temp_hdr_vui_mkv, stall_timeout_sec=60)
+        if rc in (0, 1) and not stalled and os.path.isfile(self.temp_hdr_vui_mkv) and os.path.getsize(self.temp_hdr_vui_mkv) > 0:
+            print("    [OK] Video-Only Dolby Vision / HDR10 MKV container ready for lossless audio mux.")
+            return self.temp_hdr_vui_mkv
+        return None
+
     def mux_with_ffmpeg_fallback(
         self, abs_input_video, abs_output_file, clean_movie_title, sub_tracks, strip_orig_subs,
-        video_input_path=None, orig_fps=None, is_hdr_output=False
+        video_input_path=None, orig_fps=None, is_hdr_output=False, hdr_mkv_colour_args=None
     ):
         print(" -> [MUX-FALLBACK] Remuxing via FFmpeg lossless stream copy...")
         vid_src = video_input_path or self.temp_silent_3d
+
+        if is_hdr_output and vid_src.lower().endswith(".hevc"):
+            wrapped_mkv = self.wrap_raw_hevc_hdr_to_mkv(vid_src, orig_fps, hdr_mkv_colour_args)
+            if wrapped_mkv:
+                vid_src = wrapped_mkv
 
         def _run_ff_mux(drop_src_subs=False):
             if os.path.exists(abs_output_file):
@@ -1454,7 +1492,7 @@ class Cinema3DPipeline:
         return True
 
     # =========================================================
-    # FILE, PROBE, HDR/DV8.1 METADATA, SIZE-CAP & CLEANUP UTILS
+    # FILE, TRANSFER RETRY, PROBE, HDR METADATA & CLEANUP UTILS
     # =========================================================
     @staticmethod
     def list_video_files(folder, ignore_temp=False):
@@ -1475,26 +1513,136 @@ class Cinema3DPipeline:
             pass
         return sorted(out)
 
-    @staticmethod
-    def background_move_to_final(source, destination):
+    def _load_pending_transfers(self):
+        if not os.path.isfile(self.pending_transfers_file):
+            return []
+        try:
+            with open(self.pending_transfers_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_pending_transfers(self, items):
+        try:
+            if items:
+                with open(self.pending_transfers_file, "w", encoding="utf-8") as f:
+                    json.dump(items, f, indent=2)
+            elif os.path.exists(self.pending_transfers_file):
+                os.remove(self.pending_transfers_file)
+        except Exception:
+            pass
+
+    def _record_pending_transfer(self, source, destination):
+        with self._transfer_lock:
+            items = [it for it in self._load_pending_transfers() if not _same_path(it.get("src", ""), source)]
+            items.append({"src": source, "dst": destination})
+            self._save_pending_transfers(items)
+
+    def _remove_pending_transfer(self, source):
+        with self._transfer_lock:
+            items = [it for it in self._load_pending_transfers() if not _same_path(it.get("src", ""), source)]
+            self._save_pending_transfers(items)
+
+    def background_move_to_final(self, source, destination):
         base = os.path.basename(source)
+        if not os.path.isfile(source):
+            self._remove_pending_transfer(source)
+            return
         if _same_path(source, destination):
             print(f"\n[TRANSFER] Output already in final_dir: {base}")
+            self._remove_pending_transfer(source)
             return
+
+        self._record_pending_transfer(source, destination)
         part_dest = destination + ".part"
-        print(f"\n[TRANSFER] Moving {base} to final destination...")
+        retry_delays = (0, 5, 15, 30)
+
+        for attempt, delay in enumerate(retry_delays, start=1):
+            if delay > 0:
+                print(f"\n[TRANSFER] Retry {attempt}/{len(retry_delays)} for {base} in {delay}s (waiting for NAS/SMB share)...")
+                time.sleep(delay)
+            else:
+                print(f"\n[TRANSFER] Moving {base} to final destination...")
+            try:
+                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                if os.path.exists(part_dest):
+                    try:
+                        os.remove(part_dest)
+                    except Exception:
+                        pass
+                shutil.copy2(source, part_dest)
+                os.replace(part_dest, destination)
+                os.remove(source)
+                self._remove_pending_transfer(source)
+                print(f"\n[TRANSFER] Completed: {base}")
+                return
+            except Exception as e:
+                print(f"\n[TRANSFER] Attempt {attempt}/{len(retry_delays)} failed for {base}: {e}")
+                if os.path.exists(part_dest):
+                    try:
+                        os.remove(part_dest)
+                    except Exception:
+                        pass
+
+        print(f"\n[TRANSFER] Keeping {base} staged in {self.output_dir} -> will auto-retry when final_dir is reachable.")
+
+    def sweep_orphaned_staged_outputs(self):
+        if _same_path(self.output_dir, self.final_dir):
+            return
+        if self.active_transfer_thread is not None and self.active_transfer_thread.is_alive():
+            return
+        if not os.path.isdir(self.final_dir):
+            return
+
+        candidates = []
+        seen = set()
+
+        with self._transfer_lock:
+            pending = list(self._load_pending_transfers())
+
+        for it in pending:
+            src = it.get("src", "")
+            dst = it.get("dst", "")
+            if src and dst and os.path.isfile(src):
+                norm_s = os.path.normcase(os.path.abspath(src))
+                if norm_s not in seen and self.is_file_ready(src, wait_sec=1):
+                    seen.add(norm_s)
+                    candidates.append((src, dst))
+            elif src and not os.path.exists(src):
+                self._remove_pending_transfer(src)
+
+        if self.output_suffix and os.path.isdir(self.output_dir):
+            expected_tail = f" {self.output_suffix.lower()}.mkv"
+            try:
+                for entry in sorted(os.listdir(self.output_dir)):
+                    if not entry.lower().endswith(expected_tail):
+                        continue
+                    src = os.path.join(self.output_dir, entry)
+                    norm_s = os.path.normcase(os.path.abspath(src))
+                    if norm_s not in seen and os.path.isfile(src) and self.is_file_ready(src, wait_sec=1):
+                        seen.add(norm_s)
+                        candidates.append((src, os.path.join(self.final_dir, entry)))
+            except Exception:
+                pass
+
+        if candidates:
+            def _sweep_worker(items):
+                for s, d in items:
+                    self.background_move_to_final(s, d)
+
+            print(f"\n[SWEEP] Found {len(candidates)} staged output(s) waiting for transfer -> moving to final_dir...")
+            self.active_transfer_thread = threading.Thread(target=_sweep_worker, args=(candidates,))
+            self.active_transfer_thread.start()
+
+    @staticmethod
+    def has_nonzero_header(filepath, probe_bytes=64):
         try:
-            shutil.copy2(source, part_dest)
-            os.replace(part_dest, destination)
-            os.remove(source)
-            print(f"\n[TRANSFER] Completed: {base}")
-        except Exception as e:
-            print(f"\n[TRANSFER] Failed for {base}: {e}")
-            if os.path.exists(part_dest):
-                try:
-                    os.remove(part_dest)
-                except Exception:
-                    pass
+            with open(filepath, "rb") as f:
+                head = f.read(probe_bytes)
+            return len(head) > 0 and any(b != 0 for b in head)
+        except OSError:
+            return False
 
     @staticmethod
     def is_file_ready(filepath, wait_sec=5):
@@ -1961,9 +2109,9 @@ class Cinema3DPipeline:
                         print("    [WARN] Dolby Vision RPU injection failed -> falling back to static HDR10.")
 
                 if injected_labels:
-                    injected_Labels_str = " + ".join(injected_labels) + " (HDR10 compatible)"
-                    print(f"    [OK] Active 3D HDR bitstream: {injected_Labels_str}")
-                    return cur_hevc, injected_Labels_str
+                    injected_str = " + ".join(injected_labels) + " (HDR10 compatible)"
+                    print(f"    [OK] Active 3D HDR bitstream: {injected_str}")
+                    return cur_hevc, injected_str
 
                 if os.path.exists(cur_hevc):
                     try:
@@ -1971,7 +2119,6 @@ class Cinema3DPipeline:
                     except Exception:
                         pass
 
-        # Pure static HDR10 (or fallback if dynamic injection failed): ensure HEVC SPS VUI has 9/16/9/TV
         if os.path.exists(self.temp_hdr_vui_mkv):
             try:
                 os.remove(self.temp_hdr_vui_mkv)
@@ -2134,7 +2281,6 @@ class Cinema3DPipeline:
         shadow_w = max(1, int(round(1 * scale_ui)))
         margin_v = max(20, int(round(80 * scale_ui)))
 
-        # Eye-friendly dimmed cinema paper-white (#B8B8B8) in HDR/DV mode so OLED AR glasses don't glare at peak nits
         primary_col = "&H00B8B8B8" if is_hdr_output else "&H00FFFFFF"
         back_col = "&HA0000000" if is_hdr_output else "&H80000000"
 
@@ -2762,14 +2908,14 @@ class Cinema3DPipeline:
         current_prep_sig = {
             "crop": apply_crop, "imax": is_imax, "var": force_var,
             "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax, "4khsbs": use_4khsbs,
-            "hdr": hdr_active, "grain": apply_denoise, "ver": 28
+            "hdr": hdr_active, "grain": apply_denoise, "ver": 29
         }
         current_render_sig = {
             "div": divergence, "model": depth_model, "res": resolution, "crf": eff_crf,
             "cap_target_kbps": size_cap_plan["target_kbps"] if size_cap_plan else 0,
             "cap_maxrate_kbps": size_cap_plan["maxrate_kbps"] if size_cap_plan else 0,
             "var": force_var, "mvhevc": is_mvhevc_mode, "4kmax": use_4kmax,
-            "4khsbs": use_4khsbs, "hdr": hdr_active, "ver": 28
+            "4khsbs": use_4khsbs, "hdr": hdr_active, "ver": 29
         }
         if use_4khsbs:
             current_render_sig["pad_169"] = True
@@ -2872,7 +3018,6 @@ class Cinema3DPipeline:
                     _save_state(is_var_imax, crop_active_for_hdr)
 
                     needs_scale = (is_4k and not is_4k_eye_input) or (is_4k_eye_input and ((orig_w < 3840 and orig_h < 2160) or orig_w > 3840 or orig_h > 2160))
-                    # In hdr_active mode, pure PQ 4K 16:9 sources without crop/scale/denoise bypass re-encoding (only HLG->PQ requires libplacebo)
                     needs_hdr_xform = is_hdr and (not hdr_active or (hdr_meta or {}).get("color_trc") == "arib-std-b67")
                     needs_preprocessing = needs_scale or needs_hdr_xform or needs_recode or apply_denoise or (is_imax and not is_var_imax) or bool(detected_crop)
 
@@ -2894,10 +3039,29 @@ class Cinema3DPipeline:
                         target_w = max(4, int(round((act_w * scale_factor) / 4.0)) * 4)
                         target_h = max(2, int(round((act_h * scale_factor) / 2.0)) * 2)
 
+                        is_pure_hdr_crop = (
+                            hdr_active
+                            and act_w == target_w
+                            and act_h == target_h
+                            and (hdr_meta or {}).get("color_trc") != "arib-std-b67"
+                        )
+
                         vf_filters = []
-                        if hdr_active:
+                        need_vulkan_prep = False
+                        if is_pure_hdr_crop:
+                            print(f"    Starting bit-exact 10-bit PQ YUV crop (NVDEC -> {target_w}x{target_h}, bypassing libplacebo roundtrip)...")
+                            if detected_crop:
+                                vf_filters.append(f"crop={detected_crop}")
+                            vf_filters.extend(["format=yuv420p10le", "setsar=1"])
+                            prep_bsf = "filter_units=remove_types=62|63"
+                            prep_color_args = [
+                                "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                                "-colorspace", "bt2020nc", "-color_range", "tv",
+                            ]
+                        elif hdr_active:
+                            need_vulkan_prep = True
                             placebo_fmt = "yuv420p10le" if apply_denoise else "p010le"
-                            print(f"    Starting GPU 10-bit HDR10 PQ pre-processing (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo linear ewa_lanczos, no SDR tonemap -> {target_w}x{target_h})...")
+                            print(f"    Starting GPU 10-bit HDR10 PQ scaling pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo linear ewa_lanczos -> {target_w}x{target_h})...")
                             vf_filters.append(
                                 f"libplacebo={crop_opts}w={target_w}:h={target_h}:upscaler=spline36:downscaler=ewa_lanczos:"
                                 f"format={placebo_fmt}:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:"
@@ -2910,6 +3074,7 @@ class Cinema3DPipeline:
                                 "-colorspace", "bt2020nc", "-color_range", "tv",
                             ]
                         elif is_hdr:
+                            need_vulkan_prep = True
                             placebo_fmt = "yuv420p10le" if apply_denoise else "p010le"
                             print(f"    Starting GPU tonemapping pipeline (vk:{self.vulkan_gpu_idx} + NVDEC + libplacebo ewa_lanczos -> {target_w}x{target_h})...")
                             vf_filters.append(
@@ -2937,7 +3102,7 @@ class Cinema3DPipeline:
                             vf_filters.append("hqdn3d=2:1.5:3:2.25")
 
                         hw_args = (
-                            (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if is_hdr else [])
+                            (["-init_hw_device", f"vulkan=vk:{self.vulkan_gpu_idx}", "-filter_hw_device", "vk"] if need_vulkan_prep else [])
                             + (["-hwaccel", "cuda"] if not needs_recode else [])
                         )
                         prep_preset = "p5" if is_4k_eye_input else "p7"
@@ -2983,7 +3148,6 @@ class Cinema3DPipeline:
                             "-i", abs_input_video, "-map", "0:V:0", "-c:v", "copy",
                         ]
                         if hdr_active and (hdr_meta or {}).get("codec_name") == "hevc":
-                            # Strip dual-layer DV7 EL/RPU NALUs cleanly so iw3 receives a pure single-layer HDR10 PQ stream
                             copy_cmd.extend(["-bsf:v", "filter_units=remove_types=62|63"])
                         copy_cmd.append(self.temp_video_only)
                         subprocess.run(copy_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
@@ -3043,7 +3207,11 @@ class Cinema3DPipeline:
                     iw3_env["IW3_CAP_MAXRATE_KBPS"] = "60000"
                     iw3_env["IW3_CAP_BUFSIZE_KBPS"] = "120000"
 
-                iw3_colorspace = ("bt2020-pq-tv" if self.iw3_has_bt2020_pq else "unspecified") if hdr_active else "bt709"
+                if hdr_active:
+                    iw3_colorspace = "bt2020-pq-tv" if self.iw3_has_bt2020_pq else ("auto" if self.iw3_has_auto_cs else "unspecified")
+                else:
+                    iw3_colorspace = "bt709"
+
                 iw3_command = iw3_entry + [
                     "-i", source_for_rendering, "-o", self.temp_silent_3d,
                     "--method", "row_flow_v3", "--divergence", divergence, "--depth-model", depth_model,
@@ -3119,7 +3287,7 @@ class Cinema3DPipeline:
 
         mux_ok = False
         try:
-            rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(_build_mux_cmd(False, True), abs_output_file, stall_timeout_sec=90)
+            rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(_build_mux_cmd(False, True), abs_output_file, stall_timeout_sec=60)
             if rc in (0, 1) and not stalled:
                 mux_ok = True
             else:
@@ -3128,38 +3296,40 @@ class Cinema3DPipeline:
                         os.remove(abs_output_file)
                     except Exception:
                         pass
-                if stalled or orig_fps:
-                    reason = "stalled" if stalled else f"exited with code {rc}"
+                # Only retry mkvmerge on immediate exit errors (not on TrueHD stalls, which would stall a second time)
+                if not stalled and orig_fps:
                     drop_subs_retry = not strip_orig_subs
                     extra_note = " & dropping original subtitles" if drop_subs_retry else ""
-                    print(f"    [WARN] mkvmerge {reason} -> retrying without --fix-bitstream-timing-information{extra_note}...")
+                    print(f"    [WARN] mkvmerge exited with code {rc} -> retrying without --fix-bitstream-timing-information{extra_note}...")
                     rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(
-                        _build_mux_cmd(drop_subs_retry, False), abs_output_file, stall_timeout_sec=90
+                        _build_mux_cmd(drop_subs_retry, False), abs_output_file, stall_timeout_sec=60
                     )
                     if rc in (0, 1) and not stalled:
                         mux_ok = True
-                elif not strip_orig_subs:
+                elif not stalled and not strip_orig_subs:
                     print("    [WARN] mkvmerge failed with source subtitles -> retrying without original subtitles...")
                     rc, stalled, out_lines = self.run_mkvmerge_with_watchdog(
-                        _build_mux_cmd(True, False), abs_output_file, stall_timeout_sec=90
+                        _build_mux_cmd(True, False), abs_output_file, stall_timeout_sec=60
                     )
                     if rc in (0, 1) and not stalled:
                         mux_ok = True
 
             if not mux_ok:
-                if out_lines:
+                if out_lines and not stalled:
                     print("    [WARN] Last mkvmerge output:")
                     for line in out_lines[-4:]:
                         print(f"        {line}")
                 mux_ok = self.mux_with_ffmpeg_fallback(
                     abs_input_video, abs_output_file, clean_movie_title, self._last_sub_tracks, strip_orig_subs,
-                    video_input_path=video_for_mux, orig_fps=orig_fps, is_hdr_output=hdr_active
+                    video_input_path=video_for_mux, orig_fps=orig_fps,
+                    is_hdr_output=hdr_active, hdr_mkv_colour_args=hdr_mkv_colour_args
                 )
         except Exception as e:
             print(f"\n[WARN] mkvmerge execution error ({e}) -> attempting FFmpeg fallback...")
             mux_ok = self.mux_with_ffmpeg_fallback(
                 abs_input_video, abs_output_file, clean_movie_title, self._last_sub_tracks, strip_orig_subs,
-                video_input_path=video_for_mux, orig_fps=orig_fps, is_hdr_output=hdr_active
+                video_input_path=video_for_mux, orig_fps=orig_fps,
+                is_hdr_output=hdr_active, hdr_mkv_colour_args=hdr_mkv_colour_args
             )
 
         if not mux_ok:
@@ -3215,11 +3385,25 @@ class Cinema3DPipeline:
 
         try:
             while True:
+                self.sweep_orphaned_staged_outputs()
+
                 c_videos = [f for f in self.list_video_files(self.work_dir, ignore_temp=True) if f not in self.failed_files]
                 if c_videos:
                     input_video_c = c_videos[0]
                     filename = os.path.basename(input_video_c)
                     source_video_nas = os.path.join(self.watch_dir, filename)
+                    if not self.is_file_ready(input_video_c, wait_sec=2):
+                        time.sleep(5)
+                        continue
+                    if not self.has_nonzero_header(input_video_c):
+                        print(f"\n[ERROR] Corrupt 0x00 null-byte header in work_dir (incomplete pre-allocated file): {filename}")
+                        q_dest = os.path.join(self.failed_local_dir, filename)
+                        try:
+                            shutil.move(input_video_c, q_dest)
+                            print(f" -> Quarantined to: {q_dest}")
+                        except Exception:
+                            self.failed_files.add(input_video_c)
+                        continue
                     print(f"\n[QUEUE] Resuming local file in work_dir: {filename}")
                 else:
                     e_videos = [f for f in self.list_video_files(self.watch_dir, ignore_temp=True) if f not in self.failed_files]
@@ -3228,9 +3412,20 @@ class Cinema3DPipeline:
                         continue
                     source_video_nas = e_videos[0]
                     filename = os.path.basename(source_video_nas)
-                    if not self.is_file_ready(source_video_nas):
+                    if not self.is_file_ready(source_video_nas, wait_sec=5):
                         time.sleep(5)
                         continue
+                    if not self.has_nonzero_header(source_video_nas):
+                        tries = self.null_header_counts.get(source_video_nas, 0) + 1
+                        self.null_header_counts[source_video_nas] = tries
+                        if tries < 3:
+                            print(f"\n[WAIT] {filename} has 0x00 pre-allocated header (check {tries}/3) -> waiting for writer...")
+                            time.sleep(10)
+                            continue
+                        print(f"\n[ERROR] Corrupt 0x00 null-byte file header in watch_dir (skipping): {filename}")
+                        self.failed_files.add(source_video_nas)
+                        continue
+                    self.null_header_counts.pop(source_video_nas, None)
 
                     print("\n" + "=" * 70)
                     print(f" NEW MOVIE DETECTED: {filename}")
@@ -3325,7 +3520,7 @@ class Cinema3DPipeline:
                         pass
 
                     next_videos = [f for f in self.list_video_files(self.watch_dir, ignore_temp=True) if f not in self.failed_files]
-                    if next_videos and self.is_file_ready(next_videos[0]):
+                    if next_videos and self.is_file_ready(next_videos[0], wait_sec=3) and self.has_nonzero_header(next_videos[0]):
                         next_filename = os.path.basename(next_videos[0])
                         print(f"\n[PREFETCH] Staging next movie -> work_dir ({next_filename})...")
                         try:
